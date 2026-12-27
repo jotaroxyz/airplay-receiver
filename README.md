@@ -5,18 +5,18 @@ Windows tray app that receives iPhone/iPad Screen Mirroring over AirPlay and sho
 ## Behavior
 
 - Advertises the desktop's computer name over mDNS (`_airplay._tcp` and `_raop._tcp`); no Bonjour install needed.
-- Generates a fresh six-digit pairing code each run. It also appears in the tray tooltip and menu, in a startup notification, and left-clicking the tray icon copies it to the clipboard.
-- The pairing code pops up in a small desktop window when an iPhone connects or tries to pair. The iPhone asks for that code as the AirPlay password before mirroring; Apple's 4-digit PIN flow is disabled because it cannot carry six digits.
-- The mirror window is created on the first decoded video frame and shows only the picture. Closing it hides it until the next connection.
-- Frames are decoded on a background worker with a compressed-frame queue, so frame bursts do not stall the receiver or build up a stale backlog; the window always paints the newest decoded frame.
+- Generates a fresh six-digit pairing code and replaces it on every pairing challenge, so a code is only good for the next attempt. The current code is shown only in the pairing popup window.
+- The pairing popup opens when an iPhone tries to pair, and updates to the latest code if the attempt is rejected. The iPhone asks for the code as the AirPlay password before mirroring; Apple's 4-digit PIN flow is disabled because it cannot carry six digits.
+- The mirror window is created on the first decoded video frame and shows only the picture. Closing it hides it until the next connection. It is sized to the picture within the desktop work area and adapts if the stream changes resolution or orientation.
+- Frames are decoded on a background worker with a compressed-frame queue, so frame bursts do not stall the receiver or build up a stale backlog; the window always paints the newest decoded frame, scaled with area averaging or bilinear filtering instead of nearest-neighbour stretching.
 - Audio is not played.
-- Tray menu: pairing code, Copy pairing code, Quit.
+- Tray menu: Quit.
 
 ## Usage
 
 1. Run `airplay-receiver.exe` (portable) or install with `airplay-receiver-setup.exe`.
 2. If Windows Firewall asks, allow AirPlay Receiver on private networks.
-3. On the iPhone open Control Center, tap Screen Mirroring, and choose the PC name. The pairing code window opens on the desktop; enter that code on the iPhone.
+3. On the iPhone open Control Center, tap Screen Mirroring, and choose the PC name. The pairing code window opens on the desktop; enter that code on the iPhone. If the attempt is rejected, the popup shows the new code for the next try.
 4. Close the mirror window to hide it; stop mirroring on the iPhone to end the session.
 
 `airplay-receiver.state` and `airplay-receiver.log` are written next to the exe.
@@ -41,6 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 `scripts\build-installer.ps1` writes `dist\airplay-receiver-portable.exe` and `dist\airplay-receiver-setup.exe`.
 The portable exe is the whole app: static CRT, OpenH264 linked in, only Windows system DLLs imported.
+`vendor\rust-airplay` is a patched copy of `rust-airplay 0.3.2`, selected via `[patch.crates-io]` in `Cargo.toml`, that adds the password-challenge callback used to rotate the pairing code.
 
 Checks:
 
@@ -50,8 +51,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Automated tests cover code generation, request-trace prompt detection, identity persistence, H.264 decoding, background frame decoding/flush, mirror window lifecycle, and the pairing popup; the installer is smoke-tested with silent install/uninstall.
-The control service, mDNS advertisement, password gate, and frame rendering were verified locally on Windows; pairing and mirroring with a physical iPhone still need a manual check on the LAN.
+Automated tests cover code generation and rotation, identity persistence, H.264 decoding and sequence changes, background frame decoding/flush, image scaling, mirror window lifecycle/resize, and the pairing popup; the installer is smoke-tested with silent install/uninstall.
+The control service, mDNS advertisement, password gate, code rotation on each challenge, and frame painting were verified locally on Windows; pairing and mirroring with a physical iPhone still need a manual check on the LAN.
 
 ## License
 

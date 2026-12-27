@@ -626,8 +626,6 @@ dependencies = [
 [[package]]
 name = "rust-airplay"
 version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb1e85bcf0d3f464413f5a043988969b75948335e1d747e26243b43516a0c21"
 dependencies = [
  "aes",
  "aes-gcm",

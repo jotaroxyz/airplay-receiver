@@ -1,29 +1,21 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLORONCOLOR, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FONT_WEIGHT, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetDC, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
-    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, WHITE_BRUSH,
-};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FONT_WEIGHT, FW_NORMAL, FW_SEMIBOLD, FillRect,
+    GetDC, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
@@ -39,32 +31,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetSystemMetrics, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    IsWindowVisible, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNORMAL,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_STRING,
+    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE,
+    WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::scaler::Scaler;
 use crate::state::{
-    MSG_MIRROR_CLOSE, MSG_MIRROR_FRAME, MSG_MIRROR_SHOW, MSG_PAIRING_SHOW, MSG_SERVER_FAILED,
-    MSG_SERVER_STOPPED, MSG_TRAY, SharedState,
+    FrameStore, MSG_MIRROR_CLOSE, MSG_MIRROR_FRAME, MSG_MIRROR_SHOW, MSG_PAIRING_SHOW,
+    MSG_SERVER_FAILED, MSG_SERVER_STOPPED, MSG_TRAY, SharedState,
 };
 
 const TRAY_ICON_ID: u32 = 1;
-const ID_COPY_CODE: u32 = 1;
-const ID_QUIT: u32 = 2;
+const ID_QUIT: u32 = 1;
 
 struct Ui {
     shared: Arc<SharedState>,
     tray_hwnd: AtomicIsize,
     tray_added: AtomicBool,
     mirror_hwnd: AtomicIsize,
+    mirror_frame_width: AtomicU32,
+    mirror_frame_height: AtomicU32,
     pairing_hwnd: AtomicIsize,
     quitting: AtomicBool,
     taskbar_created_msg: u32,
@@ -82,8 +75,13 @@ struct MirrorBackBuffer {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    bits: *mut u8,
     width: i32,
     height: i32,
+    version: u64,
+    frame_width: u32,
+    frame_height: u32,
+    scaler: Scaler,
 }
 
 impl MirrorBackBuffer {
@@ -101,9 +99,31 @@ impl MirrorBackBuffer {
                 let _ = ReleaseDC(None, screen);
                 return None;
             }
-            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap =
+                match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    Ok(bitmap) => bitmap,
+                    Err(_) => {
+                        let _ = ReleaseDC(None, screen);
+                        let _ = DeleteDC(dc);
+                        return None;
+                    }
+                };
             let _ = ReleaseDC(None, screen);
-            if bitmap.0.is_null() {
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 let _ = DeleteDC(dc);
                 return None;
             }
@@ -117,10 +137,63 @@ impl MirrorBackBuffer {
                 dc,
                 bitmap,
                 previous,
+                bits: bits.cast(),
                 width,
                 height,
+                version: u64::MAX,
+                frame_width: 0,
+                frame_height: 0,
+                scaler: Scaler::new(),
             })
         }
+    }
+
+    fn fill_black(&mut self) {
+        let len = (self.width as usize) * (self.height as usize);
+        unsafe {
+            let words = std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), len);
+            words.fill(0xFF00_0000);
+        }
+    }
+
+    fn render(&mut self, store: &FrameStore) {
+        let Some((target_width, target_height, x, y)) =
+            fit_rect(self.width, self.height, store.width, store.height)
+        else {
+            self.fill_black();
+            return;
+        };
+        let expected = (store.width as usize)
+            .saturating_mul(store.height as usize)
+            .saturating_mul(4);
+        if store.pixels.len() != expected {
+            self.fill_black();
+            return;
+        }
+        if self.version == store.version
+            && self.frame_width == store.width
+            && self.frame_height == store.height
+        {
+            return;
+        }
+        self.fill_black();
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, width * height * 4) };
+        self.scaler.draw(
+            &store.pixels,
+            store.width as usize,
+            store.height as usize,
+            dst,
+            width * 4,
+            x as usize,
+            y as usize,
+            target_width as usize,
+            target_height as usize,
+        );
+        self.version = store.version;
+        self.frame_width = store.width;
+        self.frame_height = store.height;
     }
 }
 
@@ -254,6 +327,8 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
         tray_hwnd: AtomicIsize::new(0),
         tray_added: AtomicBool::new(false),
         mirror_hwnd: AtomicIsize::new(0),
+        mirror_frame_width: AtomicU32::new(0),
+        mirror_frame_height: AtomicU32::new(0),
         pairing_hwnd: AtomicIsize::new(0),
         quitting: AtomicBool::new(false),
         taskbar_created_msg,
@@ -287,14 +362,6 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
         if !add_tray_icon(ui) {
             log::warn!("cannot add tray icon");
         }
-        show_balloon(
-            ui,
-            "AirPlay Receiver",
-            &format!(
-                "{} is ready. Pairing code: {}",
-                shared.receiver_name, shared.code
-            ),
-        );
     }
     Ok(())
 }
@@ -319,10 +386,7 @@ pub fn run() -> i32 {
 }
 
 fn tray_tip(shared: &SharedState) -> String {
-    format!(
-        "AirPlay Receiver ({})\nPairing code: {}",
-        shared.receiver_name, shared.code
-    )
+    format!("AirPlay Receiver ({})", shared.receiver_name)
 }
 
 unsafe fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
@@ -378,70 +442,13 @@ unsafe fn show_balloon(ui: &'static Ui, title: &str, text: &str) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
-fn copy_code(ui: &'static Ui) {
-    if unsafe { copy_text(&ui.shared.code) } {
-        unsafe {
-            show_balloon(
-                ui,
-                "AirPlay Receiver",
-                &format!("Pairing code copied: {}", ui.shared.code),
-            );
-        }
-    } else {
-        log::warn!("cannot open clipboard");
-    }
-}
-
-unsafe fn copy_text(text: &str) -> bool {
-    let mut opened = false;
-    for _ in 0..5 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !opened {
-        return false;
-    }
-    let units = wide(text);
-    let copied = (|| -> Option<bool> {
-        unsafe {
-            EmptyClipboard().ok()?;
-            let global =
-                GlobalAlloc(GMEM_MOVEABLE, units.len() * std::mem::size_of::<u16>()).ok()?;
-            let pointer = GlobalLock(global);
-            if pointer.is_null() {
-                return None;
-            }
-            std::ptr::copy_nonoverlapping(units.as_ptr(), pointer as *mut u16, units.len());
-            let _ = GlobalUnlock(global);
-            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(global.0))).ok()?;
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-    let _ = unsafe { CloseClipboard() };
-    copied
-}
-
 fn show_tray_menu(ui: &'static Ui) {
     let hwnd = raw_hwnd(ui.tray_hwnd.load(Ordering::Acquire));
-    let code_label = wide(&format!("Pairing code: {}", ui.shared.code));
-    let copy_label = wide("Copy pairing code");
     let quit_label = wide("Quit");
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(code_label.as_ptr()));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_COPY_CODE as usize,
-            PCWSTR(copy_label.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -627,6 +634,10 @@ fn show_mirror(ui: &'static Ui, stream_id: u64) {
     if stream_id == 0 || stream_id == ui.shared.dismissed_stream.load(Ordering::Acquire) {
         return;
     }
+    let (frame_width, frame_height) = {
+        let store = lock(&ui.shared.frame);
+        (store.width, store.height)
+    };
     let existing = ui.mirror_hwnd.load(Ordering::Acquire);
     let hwnd = if existing == 0 {
         let Some(hwnd) = create_mirror_window(ui) else {
@@ -637,6 +648,7 @@ fn show_mirror(ui: &'static Ui, stream_id: u64) {
     } else {
         raw_hwnd(existing)
     };
+    adapt_mirror_window(ui, hwnd, frame_width, frame_height);
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -665,6 +677,20 @@ fn show_mirror(ui: &'static Ui, stream_id: u64) {
     hide_pairing(ui);
 }
 
+fn mirror_client_size(frame_width: u32, frame_height: u32) -> (i32, i32) {
+    let work = work_area();
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let max_width = (f64::from(work_width) * 0.8).max(160.0);
+    let max_height = (f64::from(work_height) * 0.8).max(120.0);
+    let scale = (max_width / f64::from(frame_width))
+        .min(max_height / f64::from(frame_height))
+        .min(1.0);
+    let client_width = (f64::from(frame_width) * scale).round().max(160.0) as i32;
+    let client_height = (f64::from(frame_height) * scale).round().max(120.0) as i32;
+    (client_width, client_height)
+}
+
 fn create_mirror_window(ui: &'static Ui) -> Option<HWND> {
     let (frame_width, frame_height) = {
         let store = lock(&ui.shared.frame);
@@ -677,13 +703,7 @@ fn create_mirror_window(ui: &'static Ui) -> Option<HWND> {
     let work = work_area();
     let work_width = (work.right - work.left).max(1);
     let work_height = (work.bottom - work.top).max(1);
-    let max_width = (f64::from(work_width) * 0.8).max(160.0);
-    let max_height = (f64::from(work_height) * 0.8).max(120.0);
-    let scale = (max_width / f64::from(frame_width))
-        .min(max_height / f64::from(frame_height))
-        .min(1.0);
-    let client_width = (f64::from(frame_width) * scale).round().max(160.0) as i32;
-    let client_height = (f64::from(frame_height) * scale).round().max(120.0) as i32;
+    let (client_width, client_height) = mirror_client_size(frame_width, frame_height);
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -716,8 +736,60 @@ fn create_mirror_window(ui: &'static Ui) -> Option<HWND> {
         )
     }
     .ok()?;
-    log::info!("mirror window created");
+    ui.mirror_frame_width.store(frame_width, Ordering::Release);
+    ui.mirror_frame_height
+        .store(frame_height, Ordering::Release);
+    log::info!("mirror window created for {frame_width}x{frame_height}");
     Some(hwnd)
+}
+
+fn adapt_mirror_window(ui: &'static Ui, hwnd: HWND, frame_width: u32, frame_height: u32) {
+    if frame_width == 0 || frame_height == 0 {
+        return;
+    }
+    let previous_width = ui.mirror_frame_width.swap(frame_width, Ordering::AcqRel);
+    let previous_height = ui.mirror_frame_height.swap(frame_height, Ordering::AcqRel);
+    if (previous_width, previous_height) == (frame_width, frame_height) {
+        return;
+    }
+    if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    let (client_width, client_height) = mirror_client_size(frame_width, frame_height);
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    if client.right - client.left == client_width && client.bottom - client.top == client_height {
+        return;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_width,
+        bottom: client_height,
+    };
+    let style = WS_OVERLAPPEDWINDOW;
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut rect, style, false, Default::default());
+    }
+    let window_width = rect.right - rect.left;
+    let window_height = rect.bottom - rect.top;
+    let work = work_area();
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let x = work.left + (work_width - window_width) / 2;
+    let y = work.top + (work_height - window_height) / 2;
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            window_width,
+            window_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    log::info!("mirror window resized for {frame_width}x{frame_height}");
 }
 
 fn fit_rect(
@@ -804,7 +876,8 @@ unsafe fn paint_pairing(hwnd: HWND) {
             );
             SelectObject(hdc, HGDIOBJ(code_font.0));
             SetTextColor(hdc, COLORREF(0x00202020));
-            let mut code = wide(&ui.shared.code);
+            let code_text = ui.shared.code();
+            let mut code = wide(&code_text);
             let code_len = code.len() - 1;
             let code_top = (height as f32 * 0.42).round() as i32;
             let mut code_rect = RECT {
@@ -845,62 +918,15 @@ unsafe fn paint_mirror(hwnd: HWND) {
             ) {
                 *slot = MirrorBackBuffer::new(width, height);
             }
-            let Some(buffer) = slot.as_ref() else {
+            let Some(buffer) = slot.as_mut() else {
                 unsafe {
                     FillRect(hdc, &client, black);
                 }
                 return;
             };
-            let target = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
-            unsafe {
-                FillRect(buffer.dc, &target, black);
-            }
             {
                 let store = lock(&ui.shared.frame);
-                let expected = (store.width as usize)
-                    .saturating_mul(store.height as usize)
-                    .saturating_mul(4);
-                if let Some((frame_width, frame_height, x, y)) =
-                    fit_rect(width, height, store.width, store.height)
-                    && store.pixels.len() == expected
-                {
-                    let info = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: store.width as i32,
-                            biHeight: -(store.height as i32),
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB.0,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    unsafe {
-                        // COLORONCOLOR keeps scaling fast enough for 1080p frames; HALFTONE is too slow.
-                        SetStretchBltMode(buffer.dc, COLORONCOLOR);
-                        StretchDIBits(
-                            buffer.dc,
-                            x,
-                            y,
-                            frame_width,
-                            frame_height,
-                            0,
-                            0,
-                            store.width as i32,
-                            store.height as i32,
-                            Some(store.pixels.as_ptr() as *const c_void),
-                            &info,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
-                    }
-                }
+                buffer.render(&store);
             }
             let _ = unsafe { BitBlt(hdc, 0, 0, width, height, Some(buffer.dc), 0, 0, SRCCOPY) };
         });
@@ -927,7 +953,6 @@ unsafe extern "system" fn tray_wndproc(
             let event = (lparam.0 & 0xffff) as u32;
             match event {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(ui),
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => copy_code(ui),
                 _ => {}
             }
             LRESULT(0)
@@ -944,6 +969,14 @@ unsafe extern "system" fn tray_wndproc(
             let stream_id = wparam.0 as u64;
             ui.shared.frame_pending.store(false, Ordering::Release);
             if stream_id == ui.shared.active_stream.load(Ordering::Acquire) {
+                let mirror = ui.mirror_hwnd.load(Ordering::Acquire);
+                if mirror != 0 && unsafe { IsWindowVisible(raw_hwnd(mirror)) }.as_bool() {
+                    let (width, height) = {
+                        let store = lock(&ui.shared.frame);
+                        (store.width, store.height)
+                    };
+                    adapt_mirror_window(ui, raw_hwnd(mirror), width, height);
+                }
                 invalidate_mirror_if_visible(ui);
             }
             LRESULT(0)
@@ -971,10 +1004,8 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            match (wparam.0 & 0xffff) as u32 {
-                ID_COPY_CODE => copy_code(ui),
-                ID_QUIT => request_quit(ui),
-                _ => {}
+            if (wparam.0 & 0xffff) as u32 == ID_QUIT {
+                request_quit(ui);
             }
             LRESULT(0)
         }
@@ -1074,6 +1105,7 @@ unsafe extern "system" fn mirror_wndproc(
 mod tests {
     use super::*;
     use rust_airplay::{Renderer, VideoCodec, VideoConfig, VideoFrame};
+    use std::time::Duration;
     use windows::Win32::Graphics::Gdi::GetPixel;
 
     use crate::decoder::sample_access_units;
@@ -1087,6 +1119,7 @@ mod tests {
         assert_eq!(fit_rect(800, 600, 0, 400), None);
     }
 
+    #[track_caller]
     fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -1252,6 +1285,42 @@ mod tests {
             pairing_hidden().is_some(),
             "mirroring must not raise the pairing prompt"
         );
+        let mut previous_version = lock(&shared.frame).version;
+        wait_until(Duration::from_secs(5), || {
+            std::thread::sleep(Duration::from_millis(100));
+            let version = lock(&shared.frame).version;
+            if version == previous_version {
+                Some(())
+            } else {
+                previous_version = version;
+                None
+            }
+        });
+
+        {
+            let mut store = lock(&shared.frame);
+            store.width = 640;
+            store.height = 480;
+            store.pixels = vec![0x80; 640 * 480 * 4];
+            store.version += 1;
+        }
+        let stream_id = shared.active_stream.load(Ordering::Acquire);
+        unsafe {
+            let _ = PostMessageW(
+                Some(tray),
+                MSG_MIRROR_FRAME,
+                WPARAM(stream_id as usize),
+                LPARAM(0),
+            );
+        }
+        wait_until(Duration::from_secs(5), || {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(raw_hwnd(mirror), &mut client);
+            }
+            (client.right == 640 && client.bottom == 480 && mirror_painted(mirror).is_some())
+                .then_some(())
+        });
 
         first.close().unwrap();
         drop(first);

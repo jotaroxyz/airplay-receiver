@@ -23,7 +23,7 @@ pub struct FrameStore {
 /// State shared between the receiver thread, the decoder and the UI thread.
 pub struct SharedState {
     pub receiver_name: String,
-    pub code: String,
+    code: Mutex<String>,
     pub frame: Mutex<FrameStore>,
     pub frame_pending: AtomicBool,
     pub active_stream: AtomicU64,
@@ -37,7 +37,7 @@ impl SharedState {
     pub fn new(receiver_name: String, code: String) -> Self {
         Self {
             receiver_name,
-            code,
+            code: Mutex::new(code),
             frame: Mutex::new(FrameStore::default()),
             frame_pending: AtomicBool::new(false),
             active_stream: AtomicU64::new(0),
@@ -46,6 +46,20 @@ impl SharedState {
             next_stream: AtomicU64::new(0),
             tray_hwnd: AtomicIsize::new(0),
         }
+    }
+
+    pub fn code(&self) -> String {
+        self.code
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_code(&self, code: String) {
+        *self
+            .code
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = code;
     }
 
     pub fn set_tray_hwnd(&self, hwnd: HWND) {

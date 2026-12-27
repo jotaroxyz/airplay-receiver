@@ -222,6 +222,8 @@ fn decode_stream(
     let mut scratch = Vec::new();
     let mut decoder_generation = 0u64;
     let mut shown = false;
+    let mut saw_frame = false;
+    let mut last_size = None;
     loop {
         let frame = {
             let mut state = lock(&queue.state);
@@ -245,7 +247,9 @@ fn decode_stream(
                 continue;
             }
         }
-        if frame.generation != decoder_generation {
+        let new_sequence = saw_frame && H264Decoder::starts_new_sequence(&frame.data);
+        saw_frame = true;
+        if frame.generation != decoder_generation || new_sequence {
             match H264Decoder::new() {
                 Ok(fresh) => {
                     decoder = fresh;
@@ -261,6 +265,10 @@ fn decode_stream(
         let Some((width, height)) = decoder.decode(&frame.data, &mut scratch) else {
             continue;
         };
+        if last_size != Some((width, height)) {
+            last_size = Some((width, height));
+            log::info!("mirror stream {stream_id} picture {width}x{height}");
+        }
         if shared.active_stream.load(Ordering::Acquire) != stream_id {
             return;
         }
