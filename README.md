@@ -8,6 +8,7 @@ Windows tray app that receives iPhone/iPad Screen Mirroring over AirPlay and sho
 - Generates a fresh six-letter pairing code each run. It is in the tray tooltip and menu, shown in a startup notification, and left-clicking the tray icon copies it to the clipboard.
 - The iPhone asks for that code as the AirPlay password before mirroring. Apple's 4-digit PIN flow is disabled because it cannot carry six letters.
 - The mirror window is created on the first decoded video frame and shows only the picture. Closing it hides it until the next connection.
+- Frames are decoded on a background worker with a compressed-frame queue, so frame bursts do not stall the receiver or build up a stale backlog; the window always paints the newest decoded frame.
 - Audio is not played.
 - Tray menu: pairing code, Copy pairing code, Quit.
 

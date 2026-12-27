@@ -725,8 +725,11 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         MSG_MIRROR_SHOW => {
+            let stream_id = wparam.0 as u64;
             ui.shared.frame_pending.store(false, Ordering::Release);
-            show_mirror(ui, wparam.0 as u64);
+            if stream_id == ui.shared.active_stream.load(Ordering::Acquire) {
+                show_mirror(ui, stream_id);
+            }
             LRESULT(0)
         }
         MSG_MIRROR_FRAME => {

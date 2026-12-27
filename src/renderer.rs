@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use rust_airplay::{
     AudioConfig, AudioStream, RenderError, Renderer, VideoCodec, VideoConfig, VideoFrame,
@@ -9,6 +11,9 @@ use rust_airplay::{
 
 use crate::decoder::H264Decoder;
 use crate::state::{MSG_MIRROR_CLOSE, MSG_MIRROR_FRAME, MSG_MIRROR_SHOW, SharedState};
+
+const MAX_QUEUED_FRAMES: usize = 900;
+const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -53,19 +58,21 @@ impl Renderer for DesktopRenderer {
         }
         let decoder = H264Decoder::new().map_err(RenderError::Unavailable)?;
         let stream_id = self.shared.next_stream();
+        let queue = Arc::new(StreamQueue::new());
+        let worker_queue = Arc::clone(&queue);
+        let worker_shared = Arc::clone(&self.shared);
+        let worker = std::thread::Builder::new()
+            .name(format!("airplay-video-{stream_id}"))
+            .spawn(move || decode_stream(worker_shared, stream_id, worker_queue, decoder))
+            .map_err(|error| RenderError::Failed(format!("cannot start video thread: {error}")))?;
         self.shared.frame_pending.store(false, Ordering::Release);
         self.shared.active_stream.store(stream_id, Ordering::SeqCst);
         log::info!("mirror stream {stream_id} opened");
         Ok(Box::new(DesktopVideoStream {
             shared: Arc::clone(&self.shared),
             stream_id,
-            inner: Mutex::new(StreamInner {
-                decoder,
-                scratch: Vec::new(),
-                started: false,
-                shown: false,
-                closed: false,
-            }),
+            queue,
+            worker: Mutex::new(Some(worker)),
         }))
     }
 
@@ -74,18 +81,44 @@ impl Renderer for DesktopRenderer {
     }
 }
 
-struct StreamInner {
-    decoder: H264Decoder,
-    scratch: Vec<u8>,
-    started: bool,
-    shown: bool,
+struct QueuedFrame {
+    data: Vec<u8>,
+    generation: u64,
+}
+
+struct QueueState {
+    frames: VecDeque<QueuedFrame>,
+    bytes: usize,
+    generation: u64,
+    waiting_keyframe: bool,
     closed: bool,
+}
+
+struct StreamQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl StreamQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                frames: VecDeque::new(),
+                bytes: 0,
+                generation: 0,
+                waiting_keyframe: true,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
 }
 
 struct DesktopVideoStream {
     shared: Arc<SharedState>,
     stream_id: u64,
-    inner: Mutex<StreamInner>,
+    queue: Arc<StreamQueue>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl fmt::Debug for DesktopVideoStream {
@@ -96,64 +129,232 @@ impl fmt::Debug for DesktopVideoStream {
     }
 }
 
+impl DesktopVideoStream {
+    fn shutdown(&self, notify_ui: bool) {
+        {
+            let mut state = lock(&self.queue.state);
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state.frames.clear();
+            state.bytes = 0;
+            state.generation = state.generation.wrapping_add(1);
+            self.queue.ready.notify_all();
+        }
+        let worker = lock(&self.worker).take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        if notify_ui {
+            self.shared.post(MSG_MIRROR_CLOSE, self.stream_id as usize);
+        }
+    }
+}
+
 impl VideoStream for DesktopVideoStream {
     fn push(&self, frame: VideoFrame) -> Result<(), RenderError> {
-        if self.shared.dismissed_stream.load(Ordering::Acquire) == self.stream_id {
+        if self.shared.active_stream.load(Ordering::Acquire) != self.stream_id
+            || self.shared.dismissed_stream.load(Ordering::Acquire) == self.stream_id
+        {
             return Ok(());
         }
-        let mut inner = lock(&self.inner);
-        if !inner.started {
+        let mut state = lock(&self.queue.state);
+        if state.closed {
+            return Ok(());
+        }
+        if state.waiting_keyframe {
             if !frame.keyframe {
                 return Ok(());
             }
-            inner.started = true;
+            state.waiting_keyframe = false;
         }
-        let mut scratch = std::mem::take(&mut inner.scratch);
-        let size = inner.decoder.decode(&frame.data, &mut scratch);
-        let Some((width, height)) = size else {
-            inner.scratch = scratch;
-            return Ok(());
-        };
+        if state.frames.len() >= MAX_QUEUED_FRAMES
+            || state.bytes.saturating_add(frame.data.len()) > MAX_QUEUED_BYTES
         {
-            let mut store = lock(&self.shared.frame);
-            store.width = width;
-            store.height = height;
-            std::mem::swap(&mut store.pixels, &mut scratch);
-            store.version = store.version.wrapping_add(1);
+            state.frames.clear();
+            state.bytes = 0;
+            state.generation = state.generation.wrapping_add(1);
+            state.waiting_keyframe = !frame.keyframe;
+            log::warn!("video queue overflowed; waiting for the next keyframe");
+            if !frame.keyframe {
+                return Ok(());
+            }
         }
-        inner.scratch = scratch;
-        if !inner.shown {
-            inner.shown = true;
-            self.shared.post(MSG_MIRROR_SHOW, self.stream_id as usize);
-        } else if !self.shared.frame_pending.swap(true, Ordering::AcqRel) {
-            self.shared.post(MSG_MIRROR_FRAME, self.stream_id as usize);
-        }
+        state.bytes += frame.data.len();
+        let generation = state.generation;
+        state.frames.push_back(QueuedFrame {
+            data: frame.data,
+            generation,
+        });
+        drop(state);
+        self.queue.ready.notify_one();
         Ok(())
     }
 
     fn flush(&self) -> Result<(), RenderError> {
-        let mut inner = lock(&self.inner);
-        inner.decoder = H264Decoder::new().map_err(RenderError::Failed)?;
-        inner.started = false;
+        let mut state = lock(&self.queue.state);
+        state.frames.clear();
+        state.bytes = 0;
+        state.generation = state.generation.wrapping_add(1);
+        state.waiting_keyframe = true;
         Ok(())
     }
 
     fn close(&self) -> Result<(), RenderError> {
-        let mut inner = lock(&self.inner);
-        if !inner.closed {
-            inner.closed = true;
-            self.shared.post(MSG_MIRROR_CLOSE, self.stream_id as usize);
-        }
+        self.shutdown(true);
         Ok(())
     }
 }
 
 impl Drop for DesktopVideoStream {
     fn drop(&mut self) {
-        if let Ok(inner) = self.inner.lock()
-            && !inner.closed
+        self.shutdown(true);
+    }
+}
+
+fn decode_stream(
+    shared: Arc<SharedState>,
+    stream_id: u64,
+    queue: Arc<StreamQueue>,
+    mut decoder: H264Decoder,
+) {
+    let mut scratch = Vec::new();
+    let mut decoder_generation = 0u64;
+    let mut shown = false;
+    loop {
+        let frame = {
+            let mut state = lock(&queue.state);
+            loop {
+                if let Some(frame) = state.frames.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(frame.data.len());
+                    break frame;
+                }
+                if state.closed {
+                    return;
+                }
+                state = queue
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
         {
-            self.shared.post(MSG_MIRROR_CLOSE, self.stream_id as usize);
+            let state = lock(&queue.state);
+            if state.closed || frame.generation != state.generation {
+                continue;
+            }
         }
+        if frame.generation != decoder_generation {
+            match H264Decoder::new() {
+                Ok(fresh) => {
+                    decoder = fresh;
+                    scratch.clear();
+                    decoder_generation = frame.generation;
+                }
+                Err(error) => {
+                    log::warn!("cannot reset h264 decoder: {error}");
+                    continue;
+                }
+            }
+        }
+        let Some((width, height)) = decoder.decode(&frame.data, &mut scratch) else {
+            continue;
+        };
+        if shared.active_stream.load(Ordering::Acquire) != stream_id {
+            return;
+        }
+        if shared.dismissed_stream.load(Ordering::Acquire) == stream_id {
+            let mut state = lock(&queue.state);
+            state.frames.clear();
+            state.bytes = 0;
+            return;
+        }
+        {
+            let state = lock(&queue.state);
+            if state.closed || frame.generation != state.generation {
+                continue;
+            }
+        }
+        {
+            let mut store = lock(&shared.frame);
+            store.width = width;
+            store.height = height;
+            std::mem::swap(&mut store.pixels, &mut scratch);
+            store.version = store.version.wrapping_add(1);
+        }
+        if !shown {
+            shown = true;
+            shared.post(MSG_MIRROR_SHOW, stream_id as usize);
+        } else if !shared.frame_pending.swap(true, Ordering::AcqRel) {
+            shared.post(MSG_MIRROR_FRAME, stream_id as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_airplay::VideoCodec;
+    use std::time::{Duration, Instant};
+
+    use crate::decoder::sample_access_units;
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for decoder");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn burst_frames_decode_asynchronously_and_flush_waits_for_a_keyframe() {
+        let shared = Arc::new(SharedState::new("Test".to_string(), "123456".to_string()));
+        let renderer = DesktopRenderer::new(Arc::clone(&shared));
+        let stream = renderer
+            .open_video(VideoConfig {
+                width: Some(320),
+                height: Some(240),
+                codec: VideoCodec::H264,
+            })
+            .unwrap();
+
+        let units = sample_access_units();
+        for (index, unit) in units.iter().enumerate() {
+            stream
+                .push(VideoFrame {
+                    data: unit.to_vec(),
+                    timestamp: index as u64 * 3000,
+                    keyframe: index == 0,
+                })
+                .unwrap();
+        }
+        wait_for(|| lock(&shared.frame).version == units.len() as u64);
+        let (width, height, before_flush) = {
+            let store = lock(&shared.frame);
+            (store.width, store.height, store.version)
+        };
+        assert_eq!((width, height), (320, 240));
+
+        stream.flush().unwrap();
+        stream
+            .push(VideoFrame {
+                data: units[1].to_vec(),
+                timestamp: 0,
+                keyframe: false,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock(&shared.frame).version, before_flush);
+        stream
+            .push(VideoFrame {
+                data: units[0].to_vec(),
+                timestamp: 0,
+                keyframe: true,
+            })
+            .unwrap();
+        wait_for(|| lock(&shared.frame).version == before_flush + 1);
+        stream.close().unwrap();
     }
 }
