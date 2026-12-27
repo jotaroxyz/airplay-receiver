@@ -1,1 +1,5 @@
 /SOURCE/
+/target/
+/dist/
+airplay-receiver.state
+airplay-receiver.log

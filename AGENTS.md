@@ -75,14 +75,26 @@ Default section order:
 5. Run existing verification when relevant
 6. Report any docs intentionally left unchanged and why
 
+## Project
+
+- Windows x64 tray app. The receiver core is the `rust-airplay` crate with an OpenH264 H.264 decoder; video is painted with Win32 GDI and discovery uses the mDNS responder inside `rust-airplay` (no Bonjour, FFmpeg, SDL, GStreamer, or VC++ redistributable).
+- `main.rs` wires startup, single-instance mutex, the receiver thread, and the UI loop. Logs and the identity seed live next to the exe (`airplay-receiver.log`, `airplay-receiver.state`).
+- Pairing is a per-run six-letter uppercase code advertised through AirPlay password mode (`PinMode::Disabled` with `Config::password`); the iPhone prompts for it as the receiver password. Apple's 4-digit PIN mode is disabled.
+- The mirror window opens on the first decoded frame of a stream and shows video only; audio is not played.
+- Release artifacts are built by `scripts/build-installer.ps1`: `dist/airplay-receiver-setup.exe` and `dist/airplay-receiver-portable.exe`.
+- License is GPL-3.0-or-later; keep `LICENSE` and `THIRD_PARTY_NOTICES.md` accurate when dependencies change.
+- The root owns product requirements, `Cargo.toml`, `build.rs`, `.cargo/config.toml`, `.gitignore`, README, license/notices, `assets/` (app icon sources), and `tests/data/sample.h264` (decoder test stream).
+
 ## User Preferences
 
-- build for Windows only: a lightweight Rust tray app with a quit action, advertise the PC name, and show a content-only mirror window after pairing.
-- prefer a six-letter pairing code where supported by the native iPhone pairing prompt.
-- ship a portable `.exe` and a per-user installer under `%LOCALAPPDATA%\jotaroxyz\airplay-receiver`. offer desktop and start menu shortcuts; uninstall the app directory and shortcuts without removing the publisher directory.
-
-- `/SOURCE/` is an ignored local reference. inspect it only; do not copy, vendor, or import files from it.
+- build for Windows only: a lightweight Rust tray app with a quit action, advertise the desktop/PC name, and show a content-only mirror window after pairing. avoid Linux CI checks; prefer simple, comfortable behavior over polished UI.
+- require the six-letter pairing code before mirroring. check it through the iPhone's native AirPlay password flow since the native PIN flow only supports digits.
+- ship a single-file portable `.exe` and a per-user installer under `%LOCALAPPDATA%\jotaroxyz\airplay-receiver`. the installer asks for desktop and/or Start menu shortcuts (Start menu default on, desktop default off). uninstall removes the whole `airplay-receiver` folder and its shortcuts while preserving `%LOCALAPPDATA%\jotaroxyz` and its other contents.
+- `/SOURCE/` is an ignored local reference: inspect only; do not copy, vendor, or import files from it.
 
 ## Child DOX Index
 
-- [.github/AGENTS.md](.github/AGENTS.md): GitHub automation. the root owns product requirements and project status.
+- [.github/AGENTS.md](.github/AGENTS.md): GitHub automation and workflows.
+- [src/AGENTS.md](src/AGENTS.md): receiver source modules, UI/threading contracts, and tests.
+- [installer/AGENTS.md](installer/AGENTS.md): Inno Setup layout, shortcut tasks, uninstall cleanup, and running-app shutdown.
+- [scripts/AGENTS.md](scripts/AGENTS.md): installer/portable build script and artifact names.

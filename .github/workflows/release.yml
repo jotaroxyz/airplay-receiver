@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $match = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { Write-Error 'Cargo.toml has no package version'; exit 1 }
+          $version = $match.Groups[1].Value
+          if ("${{ github.ref_name }}".TrimStart('v') -ne $version) {
+            Write-Error "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+            exit 1
+          }
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          $found = $candidates | Where-Object { Test-Path $_ }
+          if (-not $found -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build setup and portable exe
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: airplay-receiver-windows
+          path: |
+            dist/airplay-receiver-setup.exe
+            dist/airplay-receiver-portable.exe
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(
+            (Join-Path $PWD 'dist/airplay-receiver-setup.exe'),
+            (Join-Path $PWD 'dist/airplay-receiver-portable.exe')
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path $asset)) { Write-Error "Missing release asset: $asset"; exit 1 }
+          }
+          $previous = git describe --tags --abbrev=0 --exclude $tag 2>$null
+          if ($LASTEXITCODE -eq 0 -and $previous) {
+            $changes = (git log "$previous..HEAD" --no-merges --pretty=format:"- %s (%h)") -join "`n"
+            $compare = "https://github.com/${{ github.repository }}/compare/$previous...$tag"
+          } else {
+            $changes = (git log --no-merges --pretty=format:"- %s (%h)") -join "`n"
+            $compare = "https://github.com/${{ github.repository }}/commits/$tag"
+          }
+          $notesFile = Join-Path $PWD 'dist/release-notes.md'
+          $notes = "Windows build:`n- ``airplay-receiver-setup.exe`` (installer)`n- ``airplay-receiver-portable.exe`` (portable)`n`n## Changes`n$changes`n`n**Full history**: $compare"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --notes-file $notesFile
+          } else {
+            gh release create $tag @assets --title "AirPlay Receiver $tag" --notes-file $notesFile --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
