@@ -81,6 +81,8 @@ Default section order:
 - prefer a six-letter pairing code where supported by the native iPhone pairing prompt.
 - ship a portable `.exe` and a per-user installer under `%LOCALAPPDATA%\jotaroxyz\airplay-receiver`. offer desktop and start menu shortcuts; uninstall the app directory and shortcuts without removing the publisher directory.
 
+- `/SOURCE/` is an ignored local reference. inspect it only; do not copy, vendor, or import files from it.
+
 ## Child DOX Index
 
 - [.github/AGENTS.md](.github/AGENTS.md): GitHub automation. the root owns product requirements and project status.
