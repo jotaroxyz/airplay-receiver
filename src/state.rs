@@ -10,6 +10,7 @@ pub const MSG_MIRROR_FRAME: u32 = WM_APP + 3;
 pub const MSG_MIRROR_CLOSE: u32 = WM_APP + 4;
 pub const MSG_SERVER_FAILED: u32 = WM_APP + 5;
 pub const MSG_SERVER_STOPPED: u32 = WM_APP + 6;
+pub const MSG_PAIRING_SHOW: u32 = WM_APP + 7;
 
 #[derive(Default)]
 pub struct FrameStore {

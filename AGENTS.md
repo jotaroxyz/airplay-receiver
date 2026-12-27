@@ -79,7 +79,7 @@ Default section order:
 
 - Windows x64 tray app. The receiver core is the `rust-airplay` crate with an OpenH264 H.264 decoder; video is painted with Win32 GDI and discovery uses the mDNS responder inside `rust-airplay` (no Bonjour, FFmpeg, SDL, GStreamer, or VC++ redistributable).
 - `main.rs` wires startup, single-instance mutex, the receiver thread, and the UI loop. Logs and the identity seed live next to the exe (`airplay-receiver.log`, `airplay-receiver.state`).
-- Pairing is a per-run six-letter uppercase code advertised through AirPlay password mode (`PinMode::Disabled` with `Config::password`); the iPhone prompts for it as the receiver password. Apple's 4-digit PIN mode is disabled.
+- Pairing is a per-run six-digit code advertised through AirPlay password mode (`PinMode::Disabled` with `Config::password`); the iPhone prompts for it as the receiver password. Apple's 4-digit PIN mode is disabled. A desktop popup shows the code when an iPhone connects or tries to pair.
 - The mirror window opens on the first decoded frame of a stream and shows video only; audio is not played.
 - Release artifacts are built by `scripts/build-installer.ps1`: `dist/airplay-receiver-setup.exe` and `dist/airplay-receiver-portable.exe`.
 - License is GPL-3.0-or-later; keep `LICENSE` and `THIRD_PARTY_NOTICES.md` accurate when dependencies change.
@@ -88,7 +88,7 @@ Default section order:
 ## User Preferences
 
 - build for Windows only: a lightweight Rust tray app with a quit action, advertise the desktop/PC name, and show a content-only mirror window after pairing. avoid Linux CI checks; prefer simple, comfortable behavior over polished UI.
-- require the six-letter pairing code before mirroring. check it through the iPhone's native AirPlay password flow since the native PIN flow only supports digits.
+- require the six-digit pairing code before mirroring. check it through the iPhone's native AirPlay password flow since the native PIN flow only supports digits. pop the code up on the desktop when an iPhone tries to pair.
 - ship a single-file portable `.exe` and a per-user installer under `%LOCALAPPDATA%\jotaroxyz\airplay-receiver`. the installer asks for desktop and/or Start menu shortcuts (Start menu default on, desktop default off). uninstall removes the whole `airplay-receiver` folder and its shortcuts while preserving `%LOCALAPPDATA%\jotaroxyz` and its other contents.
 - `/SOURCE/` is an ignored local reference: inspect only; do not copy, vendor, or import files from it.
 

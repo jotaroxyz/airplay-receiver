@@ -6,11 +6,11 @@
 
 ## Ownership
 
-- `main.rs`: startup, single-instance mutex, receiver thread, shutdown wiring.
-- `ui.rs`: Win32 tray icon/menu/balloon, mirror window, GDI painting, clipboard copy, computer name, quit flow.
+- `main.rs`: startup, single-instance mutex, receiver thread, shutdown wiring, request-trace file and pairing watcher lifecycle.
+- `ui.rs`: Win32 tray icon/menu/balloon, pairing popup window, mirror window, GDI painting, clipboard copy, computer name, quit flow.
 - `renderer.rs`: `rust_airplay::Renderer` and `VideoStream` implementation with a background decode worker and bounded compressed-frame queue.
 - `decoder.rs`: OpenH264 Annex-B decoder to top-down BGRA.
-- `pairing.rs`: six-letter uppercase code generation.
+- `pairing.rs`: six-digit code generation and request-trace pairing watcher.
 - `identity.rs`: persistent 32-byte identity seed.
 - `logging.rs`: file logger.
 - `state.rs`: shared state, UI messages, frame store, pending-frame flag.
@@ -28,8 +28,10 @@
 - Only the active stream may publish frames or post UI messages; an old worker must not overwrite a newer stream's frame or hide its mirror.
 - The mirror window is created on the first decoded frame of a stream, hidden on close, and reopened by the next stream. Closing dismisses the current stream; its remaining frames are not decoded.
 - Closing an old stream must not hide a newer mirror.
+- The pairing popup shows the six-digit code when the request trace reports `OPTIONS`, `GET /info`, `/pair*`, or a `401`. It hides when a mirror opens and is suppressed while a mirror is visible; closing it only hides it.
 - Audio is intentionally unsupported: `open_audio` returns `RenderError::Unavailable`; video continues without it. `open_video` accepts H.264 only.
 - Pairing uses `PinMode::Disabled` with `Config::password = Some(code)` so iOS uses the password prompt. The code is never written to disk.
+- `Config::trace_log` points at `%TEMP%\airplay-receiver-<pid>.trace`; a watcher thread tails it for pairing attempts and the file is removed on clean exit. Trace lines carry request metadata only, never bodies or keys.
 - `airplay-receiver.state` (identity seed) and `airplay-receiver.log` live next to the exe.
 - `tests/data/sample.h264` is 320x240 baseline H.264 with 12 AUD-separated access units; it drives the decoder test, the renderer burst/flush test, and the UI lifecycle/paint test.
 

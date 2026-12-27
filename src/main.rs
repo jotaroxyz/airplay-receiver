@@ -9,6 +9,7 @@ mod state;
 mod ui;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rust_airplay::Config;
@@ -63,6 +64,18 @@ fn run(exe_dir: &Path) -> Result<(), String> {
     config.pin = PinMode::Disabled;
     config.password = Some(code);
     config.on_pin = None;
+    let trace_path =
+        std::env::temp_dir().join(format!("airplay-receiver-{}.trace", std::process::id()));
+    let _ = std::fs::remove_file(&trace_path);
+    config.trace_log = Some(trace_path.clone());
+
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let watcher = pairing::spawn_prompt_watcher(
+        trace_path.clone(),
+        Arc::clone(&shared),
+        Arc::clone(&watcher_stop),
+    )
+    .map_err(|error| format!("cannot start pairing prompt watcher: {error}"))?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let receiver_shared = Arc::clone(&shared);
@@ -96,6 +109,9 @@ fn run(exe_dir: &Path) -> Result<(), String> {
 
     ui::attach_receiver(shutdown_tx, receiver);
     let exit_code = ui::run();
+    watcher_stop.store(true, Ordering::Release);
+    let _ = watcher.join();
+    let _ = std::fs::remove_file(&trace_path);
     log::info!("exiting with code {exit_code}");
     if exit_code != 0 {
         return Err(format!("the UI loop exited with code {exit_code}"));
