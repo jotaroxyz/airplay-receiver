@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -24,6 +24,7 @@ pub struct SharedState {
     pub receiver_name: String,
     pub code: String,
     pub frame: Mutex<FrameStore>,
+    pub frame_pending: AtomicBool,
     pub active_stream: AtomicU64,
     pub dismissed_stream: AtomicU64,
     pub server_error: Mutex<Option<String>>,
@@ -37,6 +38,7 @@ impl SharedState {
             receiver_name,
             code,
             frame: Mutex::new(FrameStore::default()),
+            frame_pending: AtomicBool::new(false),
             active_stream: AtomicU64::new(0),
             dismissed_stream: AtomicU64::new(0),
             server_error: Mutex::new(None),

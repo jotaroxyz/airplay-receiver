@@ -53,6 +53,7 @@ impl Renderer for DesktopRenderer {
         }
         let decoder = H264Decoder::new().map_err(RenderError::Unavailable)?;
         let stream_id = self.shared.next_stream();
+        self.shared.frame_pending.store(false, Ordering::Release);
         self.shared.active_stream.store(stream_id, Ordering::SeqCst);
         log::info!("mirror stream {stream_id} opened");
         Ok(Box::new(DesktopVideoStream {
@@ -124,7 +125,7 @@ impl VideoStream for DesktopVideoStream {
         if !inner.shown {
             inner.shown = true;
             self.shared.post(MSG_MIRROR_SHOW, self.stream_id as usize);
-        } else {
+        } else if !self.shared.frame_pending.swap(true, Ordering::AcqRel) {
             self.shared.post(MSG_MIRROR_FRAME, self.stream_id as usize);
         }
         Ok(())

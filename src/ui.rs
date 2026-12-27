@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,9 +8,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-    FillRect, GetStockObject, HALFTONE, HBRUSH, InvalidateRect, PAINTSTRUCT, SRCCOPY,
-    SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, COLORONCOLOR,
+    CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+    FillRect, GetDC, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -63,6 +65,66 @@ struct Ui {
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
+
+thread_local! {
+    static MIRROR_BACK_BUFFER: RefCell<Option<MirrorBackBuffer>> = const { RefCell::new(None) };
+}
+
+struct MirrorBackBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl MirrorBackBuffer {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        unsafe {
+            let screen = GetDC(None);
+            if screen.0.is_null() {
+                return None;
+            }
+            let dc = CreateCompatibleDC(Some(screen));
+            if dc.0.is_null() {
+                let _ = ReleaseDC(None, screen);
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let _ = ReleaseDC(None, screen);
+            if bitmap.0.is_null() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
+            if previous.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                previous,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for MirrorBackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
 
 fn ui() -> &'static Ui {
     UI.get().expect("UI initialized before message dispatch")
@@ -139,7 +201,7 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
     let hinstance = HINSTANCE(module.0);
     let icon = unsafe { app_icon() };
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    let black = unsafe { HBRUSH(GetStockObject(BLACK_BRUSH).0) };
+    let black = unsafe { black_brush() };
 
     let tray_class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -456,6 +518,7 @@ fn show_mirror(ui: &'static Ui, stream_id: u64) {
             SWP_NOMOVE | SWP_NOSIZE,
         );
         let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -552,60 +615,88 @@ fn fit_rect(
     ))
 }
 
+unsafe fn black_brush() -> HBRUSH {
+    HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0)
+}
+
 unsafe fn paint_mirror(hwnd: HWND) {
     let ui = ui();
     let mut paint = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut client) };
-    let black = unsafe { HBRUSH(GetStockObject(BLACK_BRUSH).0) };
-    unsafe {
-        FillRect(hdc, &client, black);
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    let black = unsafe { black_brush() };
+    if width > 0 && height > 0 {
+        MIRROR_BACK_BUFFER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if !matches!(
+                slot.as_ref(),
+                Some(buffer) if buffer.width == width && buffer.height == height
+            ) {
+                *slot = MirrorBackBuffer::new(width, height);
+            }
+            let Some(buffer) = slot.as_ref() else {
+                unsafe {
+                    FillRect(hdc, &client, black);
+                }
+                return;
+            };
+            let target = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            unsafe {
+                FillRect(buffer.dc, &target, black);
+            }
+            {
+                let store = lock(&ui.shared.frame);
+                let expected = (store.width as usize)
+                    .saturating_mul(store.height as usize)
+                    .saturating_mul(4);
+                if let Some((frame_width, frame_height, x, y)) =
+                    fit_rect(width, height, store.width, store.height)
+                    && store.pixels.len() == expected
+                {
+                    let info = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: store.width as i32,
+                            biHeight: -(store.height as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    unsafe {
+                        // COLORONCOLOR keeps scaling fast enough for 1080p frames; HALFTONE is too slow.
+                        SetStretchBltMode(buffer.dc, COLORONCOLOR);
+                        StretchDIBits(
+                            buffer.dc,
+                            x,
+                            y,
+                            frame_width,
+                            frame_height,
+                            0,
+                            0,
+                            store.width as i32,
+                            store.height as i32,
+                            Some(store.pixels.as_ptr() as *const c_void),
+                            &info,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+            }
+            let _ = unsafe { BitBlt(hdc, 0, 0, width, height, Some(buffer.dc), 0, 0, SRCCOPY) };
+        });
     }
-    let store = lock(&ui.shared.frame);
-    let expected = (store.width as usize)
-        .saturating_mul(store.height as usize)
-        .saturating_mul(4);
-    if let Some((width, height, x, y)) = fit_rect(
-        client.right - client.left,
-        client.bottom - client.top,
-        store.width,
-        store.height,
-    ) && store.pixels.len() == expected
-    {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: store.width as i32,
-                biHeight: -(store.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            SetStretchBltMode(hdc, HALFTONE);
-            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-            StretchDIBits(
-                hdc,
-                x,
-                y,
-                width,
-                height,
-                0,
-                0,
-                store.width as i32,
-                store.height as i32,
-                Some(store.pixels.as_ptr() as *const c_void),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-        }
-    }
-    drop(store);
     let _ = unsafe { EndPaint(hwnd, &paint) };
 }
 
@@ -634,11 +725,13 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         MSG_MIRROR_SHOW => {
+            ui.shared.frame_pending.store(false, Ordering::Release);
             show_mirror(ui, wparam.0 as u64);
             LRESULT(0)
         }
         MSG_MIRROR_FRAME => {
             let stream_id = wparam.0 as u64;
+            ui.shared.frame_pending.store(false, Ordering::Release);
             if stream_id == ui.shared.active_stream.load(Ordering::Acquire) {
                 invalidate_mirror_if_visible(ui);
             }
@@ -739,6 +832,7 @@ unsafe extern "system" fn mirror_wndproc(
 mod tests {
     use super::*;
     use rust_airplay::{Renderer, VideoCodec, VideoConfig, VideoFrame};
+    use windows::Win32::Graphics::Gdi::GetPixel;
 
     use crate::decoder::sample_access_units;
     use crate::renderer::DesktopRenderer;
@@ -768,6 +862,33 @@ mod tests {
     fn mirror_visible() -> Option<isize> {
         let raw = UI.get()?.mirror_hwnd.load(Ordering::Acquire);
         (raw != 0 && unsafe { IsWindowVisible(raw_hwnd(raw)) }.as_bool()).then_some(raw)
+    }
+
+    fn mirror_painted(raw: isize) -> Option<()> {
+        let hwnd = raw_hwnd(raw);
+        unsafe {
+            let hdc = GetDC(Some(hwnd));
+            if hdc.0.is_null() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            let mut painted = false;
+            for fy in [1, 2, 3] {
+                for fx in [1, 2, 3] {
+                    let pixel = GetPixel(
+                        hdc,
+                        (rect.right - rect.left) * fx / 4,
+                        (rect.bottom - rect.top) * fy / 4,
+                    );
+                    if pixel.0 != 0 && pixel.0 != u32::MAX {
+                        painted = true;
+                    }
+                }
+            }
+            let _ = ReleaseDC(Some(hwnd), hdc);
+            painted.then_some(())
+        }
     }
 
     fn mirror_hidden() -> Option<()> {
@@ -830,6 +951,7 @@ mod tests {
         let first = open_sample_stream(&renderer);
         push_sample(first.as_ref());
         let mirror = wait_until(Duration::from_secs(10), mirror_visible);
+        wait_until(Duration::from_secs(5), || mirror_painted(mirror));
         {
             let store = lock(&shared.frame);
             assert_eq!((store.width, store.height), (320, 240));
