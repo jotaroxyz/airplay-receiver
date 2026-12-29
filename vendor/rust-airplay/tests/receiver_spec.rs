@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use rust_airplay::fairplay::FairPlaySession;
 use rust_airplay::plist::{self, Plist};
-use rust_airplay::server::PinMode;
 use rust_airplay::{
     AudioConfig, AudioFrame, AudioStream, Config, RenderError, Renderer, VideoConfig, VideoStream,
     Volume,
@@ -318,7 +317,6 @@ async fn two_sessions_are_served_and_stop_releases_the_port() {
     config.port = port;
     config.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     config.advertise = false;
-    config.pin = PinMode::Disabled;
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {

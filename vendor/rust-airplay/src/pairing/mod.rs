@@ -15,9 +15,8 @@ pub use digest::{
 };
 pub use keys::{
     ED25519_KEY_SIZE, PAIRING_SIG_SIZE, PairVerifyKeys, X25519_KEY_SIZE,
-    decrypt_pair_verify_signature, derive_pair_setup_keys, derive_pair_verify_keys,
-    derive_stream_material, encrypt_pair_verify_signature, pair_setup_gcm_nonces,
-    verify_pair_signature,
+    decrypt_pair_verify_signature, derive_pair_verify_keys, derive_stream_material,
+    encrypt_pair_verify_signature, verify_pair_signature,
 };
 
 #[cfg(test)]
@@ -47,7 +46,6 @@ mod tests {
         let secret = [7u8; 32];
         let keys = derive_pair_verify_keys(&secret);
         assert_ne!(keys.key, keys.iv);
-        assert_ne!(keys.key, derive_pair_setup_keys(&secret).key);
     }
 
     #[test]
@@ -117,55 +115,6 @@ mod tests {
         let mut offset_zero = Aes128CtrState::new(&keys.key, &keys.iv).expect("key and iv");
         offset_zero.apply(&mut wrong_offset);
         assert_ne!(wrong_offset, plaintext);
-    }
-
-    #[test]
-    fn pair_setup_gcm_nonces_match_the_directions() {
-        let session_key: [u8; 40] = bytes(
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627",
-        );
-        let keys = derive_pair_setup_keys(&session_key);
-        assert_eq!(keys.key, bytes("707e65b3ccf0d4f5285711c73af9e9da"));
-        assert_eq!(keys.iv, bytes("e975805955b609359bb91bc2e0df87d8"));
-
-        let (decrypt_iv, encrypt_iv) = pair_setup_gcm_nonces(&session_key);
-        assert_eq!(decrypt_iv[..15], keys.iv[..15]);
-        assert_eq!(encrypt_iv[..15], keys.iv[..15]);
-        assert_eq!(decrypt_iv[15], keys.iv[15].wrapping_add(1));
-        assert_eq!(encrypt_iv[15], keys.iv[15].wrapping_add(2));
-
-        // Request direction: the client's key exchange key, sealed with the
-        // first nonce.
-        let client_public: [u8; 32] =
-            bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let (epk, tag) =
-            aes128_gcm16_encrypt(&keys.key, &decrypt_iv, &client_public).expect("seal");
-        assert_eq!(
-            epk,
-            hex("4536c117786a8651cb186a72050576b52d5b806064e65e41beaba45f4fef9200")
-        );
-        assert_eq!(tag, bytes("168132b167324a180e7a6747a3729cde"));
-        assert_eq!(
-            aes128_gcm16_decrypt(&keys.key, &decrypt_iv, &epk, &tag).expect("open"),
-            client_public
-        );
-
-        // Reply direction: the receiver's public key, sealed with the second
-        // nonce, which is what a client authenticates the receiver with.
-        let server_public: [u8; 32] =
-            bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
-        let (epk, tag) =
-            aes128_gcm16_encrypt(&keys.key, &encrypt_iv, &server_public).expect("seal");
-        assert_eq!(
-            epk,
-            hex("2bbfb37fc988be5ed3fdbffe590c81335bcddd7236ea37fef53621c26d77cddb")
-        );
-        assert_eq!(tag, bytes("0962549e68251e1994ba8cd0992187ef"));
-        assert_ne!(
-            epk,
-            hex("6516e137584aa671eb384a52252556950d7ba04044c67e619e8b847f6fcfb220"),
-            "sealing the reply with the request nonce would produce a different tag"
-        );
     }
 
     #[test]

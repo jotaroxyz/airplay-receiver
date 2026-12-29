@@ -11,7 +11,7 @@
 //!
 //! The text record is the advertisement's contract: `features` decides which
 //! flows a client offers, `pk` is the key the client later authenticates the
-//! receiver with, and `sf`/`pw` say whether a PIN or a password is expected.
+//! receiver with, and `sf`/`pw` say whether a password is expected.
 //! A receiver that advertises one thing and answers another is undiscoverable in
 //! practice, so the field list, the fixed values and the `pk` all mirror
 //! and rather than being invented here.
@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn audio_record_matches_the_expected_fields() {
-        let advertisement = Advertisement::new(&identity(), 7000, Protection::Pin);
+        let advertisement = Advertisement::new(&identity(), 7000, Protection::Password);
         assert_eq!(advertisement.port, 7000);
         assert_eq!(advertisement.raop_name, "AABBCCDDEEFF@Receiver");
         let txt = &advertisement.raop_txt;
@@ -61,8 +61,8 @@ mod tests {
             ("am", "AppleTV3,2"),
             ("md", "0,1,2"),
             ("rhd", "5.6.0.0"),
-            ("pw", "false"),
-            ("sf", "0x4"),
+            ("pw", "true"),
+            ("sf", "0x84"),
             ("sr", "44100"),
             ("ss", "16"),
             ("sv", "false"),
@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn protection_selects_the_password_fields() {
+    fn protection_selects_open_and_password_fields() {
         let open = Advertisement::new(&identity(), 7000, Protection::None);
         assert_eq!(open.raop_txt.get("pw").map(String::as_str), Some("false"));
         assert_eq!(open.raop_txt.get("sf").map(String::as_str), Some("0x4"));
@@ -116,21 +116,23 @@ mod tests {
 
         let password = Advertisement::new(&identity(), 7000, Protection::Password);
         assert_eq!(
+            password.raop_txt.get("pw").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
             password.raop_txt.get("sf").map(String::as_str),
             Some("0x84")
         );
-        // A PIN is not a password. A receiver that asks a client to pair with a PIN advertises
-        // `pw=false` and `sf=0x4` — that is what a current receiver does, read back from it with
-        // `dns-sd`. Saying otherwise sends a client down its credential path before connecting.
-        let pin = Advertisement::new(&identity(), 7000, Protection::Pin);
-        assert_eq!(pin.raop_txt.get("sf").map(String::as_str), Some("0x4"));
-        assert_eq!(pin.raop_txt.get("pw").map(String::as_str), Some("false"));
-        assert_eq!(pin.airplay_txt.get("pw").map(String::as_str), Some("false"));
+        assert_eq!(
+            password.airplay_txt.get("pw").map(String::as_str),
+            Some("true")
+        );
+
     }
 
     #[test]
     fn text_records_encode_every_field_for_info() {
-        let advertisement = Advertisement::new(&identity(), 7000, Protection::Pin);
+        let advertisement = Advertisement::new(&identity(), 7000, Protection::None);
         let (airplay, raop) = advertisement.txt_records();
 
         // Decoding the wire format gives back exactly the maps, so `/info` and
@@ -195,7 +197,7 @@ mod tests {
     #[test]
     #[ignore = "needs a working multicast DNS responder on the local network"]
     fn advertises_and_withdraws_both_records() {
-        let advertisement = Advertisement::new(&identity(), 7000, Protection::Pin);
+        let advertisement = Advertisement::new(&identity(), 7000, Protection::None);
         let advertiser = Advertiser::register(&advertisement).expect("register");
         assert_eq!(advertiser.fullnames().len(), 2);
         advertiser.unregister().expect("unregister");

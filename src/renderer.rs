@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn burst_frames_decode_asynchronously_and_flush_waits_for_a_keyframe() {
-        let shared = Arc::new(SharedState::new("Test".to_string(), "123456".to_string()));
+        let shared = Arc::new(SharedState::new("Test".to_string()));
         let renderer = DesktopRenderer::new(Arc::clone(&shared));
         let stream = renderer
             .open_video(VideoConfig {

@@ -39,33 +39,26 @@ pub enum Protection {
     None,
     /// A digest password is requested when the client sets up a session.
     Password,
-    /// The modern pairing flow asks the user for a PIN.
-    Pin,
 }
 
 impl Protection {
     /// `pw` value of both records.
     ///
-    /// A **password** and nothing else. A client reads these fields to decide whether it
-    /// needs a credential, and AirPlay advertises `pw=false` on a receiver that asks clients
-    /// to pair with a PIN, because pairing is a protocol step and a password is access
-    /// control. Saying `true` here told clients that a receiver with no password had one.
+    /// A digest password requires a credential; only an open receiver advertises
+    /// `false`.
     fn password_required(self) -> &'static str {
         match self {
-            Self::None | Self::Pin => "false",
+            Self::None => "false",
             Self::Password => "true",
         }
     }
 
     /// `sf` value of the audio record.
     ///
-    /// Read back from a running receiver with `dns-sd`: `sf=0x4` on a receiver that does
-    /// PIN pairing, and `0x84` only when a password is configured. The value this crate
-    /// used to send for PIN pairing, `0x8c`, set both the "pin required" bit and the
-    /// "password required" bit, which no receiver with a PIN alone advertises.
+    /// A digest password advertises `0x84`; an open receiver advertises `0x4`.
     fn status_flags(self) -> &'static str {
         match self {
-            Self::None | Self::Pin => RAOP_SF_OPEN,
+            Self::None => RAOP_SF_OPEN,
             Self::Password => RAOP_SF_PASSWORD,
         }
     }

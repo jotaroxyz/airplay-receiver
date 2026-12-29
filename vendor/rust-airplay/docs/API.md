@@ -75,11 +75,10 @@ path decision and prints nothing; the only files it opens are the ones a caller 
 | `advertise` | `bool` | whether the receiver registers its mDNS records; off means a client has to be told the address |
 | `seed` | `[u8; 32]` | the secret every identity key derives from; the same seed keeps a receiver recognisable across restarts |
 | `device_id` | `Option<String>` | hardware address to advertise. Derived from the seed when `None` |
-| `pin` | `PinMode` | `Disabled`, `OneTime`, or `Fixed(digits)`. The PIN is reported through `on_pin` |
 | `password` | `Option<String>` | when set, `SETUP` and the routes that change or read the session's parameters (`SET_PARAMETER`, `GET_PARAMETER`, `FLUSH`) also require this digest password |
 | `audio_codec` | `AudioCodec` | the coding used when a client never states its `ct` in `SETUP`; a declaration always wins |
 | `renderer` | `Arc<dyn Renderer>` | what plays the media |
-| `clients` | `Arc<Mutex<HashSet<[u8; 32]>>>` | client keys already verified. Read at startup, added to as clients are verified. With a PIN configured the list also decides whether a client may verify without pairing again; with the PIN disabled the legacy setup is the only way in, so the list is a record only |
+| `clients` | `Arc<Mutex<HashSet<[u8; 32]>>>` | client keys already verified. Added to as clients are verified; a record only, not an access predicate |
 | `debug_setup_body` | `bool` | include the described `SETUP` body in `SetupRequest::debug_body`; off by default because the body carries the media key |
 | `on_client` | `Option<ClientCallback>` | called the first time a client is verified, so the caller can persist the key |
 | `trace_log` | `Option<PathBuf>` | when set, request traces are appended here |
@@ -90,7 +89,6 @@ path decision and prints nothing; the only files it opens are the ones a caller 
 | `initial_volume` | `Volume` | the linear gain a session starts at; unity by default |
 | `volume_curve` | `VolumeCurve` | how a client's decibels become that gain: flat or tapered, with the `-30..0` range rescaled |
 | `log_streaming_reports` | `bool` | write the client's once-a-second streaming reports to the log |
-| `on_pin` | `Option<PinCallback>` | called with the one-time PIN as it is drawn, from a background thread |
 | `on_artwork` | `Option<ArtworkCallback>` | called with the content type and bytes of artwork a client sends |
 | `on_metadata` | `Option<MetadataCallback>` | called with the DMAP listing a client sends; `media::dmap::text` turns it into lines |
 | `on_remote_control` | `Option<RemoteControlCallback>` | called with the `DACP-ID` and `Active-Remote` a request carries |
@@ -102,14 +100,12 @@ path decision and prints nothing; the only files it opens are the ones a caller 
 | `feedback_timeout` | `Option<Duration>` | close a session whose client stopped sending `/feedback` |
 
 The callback types are `Arc<dyn Fn(..) + Send + Sync>` and are called from the thread that met
-the event: `on_client` from the connection that verified the client, `on_pin` from the thread
-that watches for a pending PIN. Work that is slow or blocking belongs on another thread.
+the event: `on_client` from the connection that verified the client. Work that is slow or
+blocking belongs on another thread.
 
 `ClientPolicy` and the `deviceID` a client sends are routing hints, not authentication: a
-peer chooses that value. The `clients` list gates `/pair-verify` only while a PIN is
-configured; with the PIN disabled it is a record, not an allow-list. `/pair-pin-start` is
-reachable without authentication by protocol, but the failure count and the 30-second lockout
-bound it. Media datagrams are filtered by the session's **host**, not by process or port.
+peer chooses that value. The `clients` list is a record, not an allow-list. Media datagrams
+are filtered by the session's **host**, not by process or port.
 
 ## The renderer contract
 
@@ -171,7 +167,7 @@ machine with no media stack.
 | `server::ServerConfig` | bind address, connection limit, idle timeout, takeover, feedback timeout |
 | `server::RouteHandlers` | the RTSP routes of one connection, plus the callbacks a program installs |
 | `server::DeviceIdentity` | the name, model, address and public key a client reads |
-| `server::PinMode`, `server::PairingState` | PIN policy and the receiver-wide pairing service |
+| `server::PairingState` | the receiver-wide pairing identity and password policy |
 | `server::SetupPorts`, `server::SetupRequest`, `server::SetupStream` | what a `SETUP` promised and what a client asked for |
 | `server::Display` | the screen geometry advertised in `/info` |
 | `server::ClientPolicy` | allow and block lists, applied in `SETUP` |
@@ -186,7 +182,7 @@ is the same work already assembled.
 
 | Type | Purpose |
 | --- | --- |
-| `discovery::Protection` | whether a client needs a PIN, a password, or nothing |
+| `discovery::Protection` | whether a client needs a password or nothing |
 | `discovery::Advertisement` | the `_raop._tcp` and `_airplay._tcp` records for one identity |
 | `discovery::Advertiser` | registers and unregisters them; keeps the full names |
 | `discovery::DiscoveryError` | why registration failed |
@@ -208,7 +204,7 @@ is the same work already assembled.
 
 ## Primitives
 
-`plist`, `wire`, `rtp`, `ntp`, `crypto`, `fairplay` and `srp` are the protocol primitives the
+`plist`, `wire`, `rtp`, `ntp`, `crypto` and `fairplay` are the protocol primitives the
 modules above are built from. They are public because a test, a tool or a protocol experiment
 may need one without the rest; each documents its bounds and its error cases and does not
 normalise its input silently.
@@ -219,8 +215,7 @@ The library writes `log` records and never prints. `info` carries the progress o
 (the receiver, the ports, the advertised names, the streams opening), `warn` a session that
 went wrong, `debug` packet-level detail. Nothing appears if the program installs no logger.
 
-The two things a person must see are not log lines: the PIN arrives through `on_pin`, and an
-error that stops the receiver is the returned `Error`. A program may print either however it
+An error that stops the receiver is the returned `Error`; a program may print it however it
 likes.
 
 ## Program responsibilities
@@ -229,7 +224,6 @@ likes.
 | --- | --- |
 | protocol, media, timing | where the seed and the client list are stored |
 | when a stream is opened or flushed | what plays it |
-| what the PIN is | how the PIN is shown |
 | what a trace line contains | where the trace goes |
 
 A program that persists the seed and the client list gets a receiver that stays recognisable
@@ -243,7 +237,7 @@ frame after a queue overflow, and the changes are in the changelog. Version 1.0 
 API is frozen.
 
 Growth-prone public types - `Config`, `ServerConfig`, `SetupRequest`, the codec enums,
-`RenderError`, `PinMode` and `SessionAuth` - are `#[non_exhaustive]`: construct them through
+`RenderError` and `SessionAuth` - are `#[non_exhaustive]`: construct them through
 their constructors or defaults and match the enums with a wildcard arm. That is what lets a
 later release add a field or a variant without breaking a caller.
 

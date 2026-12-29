@@ -2,17 +2,18 @@
 
 ## Purpose
 
-- Modified copy of the `rust-airplay` 0.3.2 crate (crates.io), selected through `[patch.crates-io]` in the root `Cargo.toml`, adding a password-challenge callback so the receiver can rotate its pairing code on every challenge.
+- Modified copy of the `rust-airplay` 0.3.2 crate (crates.io), selected through `[patch.crates-io]` in the root `Cargo.toml`, with the PIN/SRP pairing flow removed. The receiver app runs it open with no password.
 
-## Ownership
-
-- Source, docs, and tests under `vendor/rust-airplay` are upstream `rust-airplay 0.3.2` (GPL-3.0-or-later) plus the minimal local patch.
-- Root owns the Cargo patch entry, `Cargo.lock`, and user-facing pairing behavior.
+- Root owns the Cargo patch entry, `Cargo.lock`, and user-facing receiver behavior.
 
 ## Local Contracts
 
 - Upstream API otherwise stays call-compatible with 0.3.2; root code uses `rust_airplay::Config` and `Receiver` like an ordinary dependency.
-- Local patch surface:
+- PIN/SRP removal local patch surface:
+  - `/pair-pin-start` and `/pair-setup-pin` are not routed; `PinMode`, `Config::on_pin`, `PinCallback`, `src/srp.rs`, PIN/SRP pairing state and key derivation, and the PIN-verified auth/session gate are removed.
+  - `DEFAULT_FEATURES` leaves bit 27 clear; `_airplay._tcp` and `_raop._tcp` advertise `Protection::None` or `Protection::Password` only; `Protection::Pin`, `RAOP_SF_PIN`, and PIN TXT fields are removed.
+  - `/pair-setup` (legacy public-key reply) and `/pair-verify` remain.
+- Retained password-challenge patch (present for provenance/API compatibility, unused by the app):
   - `PasswordChallengeCallback = Arc<dyn Fn(bool) -> Option<String> + Send + Sync>` re-exported from `server::pairing` and `server`; the flag is true only when a new pairing attempt (or repeated failed challenges) should rotate the password.
   - `Config::on_password_challenge: Option<PasswordChallengeCallback>`; `receiver/serve.rs` applies it through `PairingState::with_password_challenge`.
   - `PairingState::password` is `Mutex<Option<Vec<u8>>>`; `password_attempt` is a receiver-wide `PasswordAttempt` (active flag, challenge count, up to eight issued digest nonces) so a retry can arrive on another connection and nonces are consumed once.
@@ -24,8 +25,9 @@
 ## Work Guidance
 
 - Keep the patch minimal and document new local deltas in root `THIRD_PARTY_NOTICES.md` and here.
-- Keep pairing attempt state and nonces receiver-wide, not per connection, and rotate codes only at attempt boundaries or after repeated failed challenges; rotating on every 401 breaks client retries.
-- Upstream docs under `vendor/rust-airplay/docs` describe upstream 0.3.2 behavior unless the patch affects them; this file and root docs control local behavior.
+- Keep the root app open (no password) so clients connect without a credential prompt.
+- Keep password attempt state and digest nonces receiver-wide, not per connection; do not log or persist secrets.
+- Upstream docs under `vendor/rust-airplay/docs` describe upstream 0.3.2 behavior except for the removed PIN/SRP flow; this file and root docs control local behavior.
 - Do not run upstream formatters or restructure the crate; format root code with `cargo fmt --all`.
 
 ## Verification

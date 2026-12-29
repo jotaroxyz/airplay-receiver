@@ -15,7 +15,7 @@ one technology and one dependency tree.
 | --- | --- |
 | discovery, pairing, FairPlay, RTSP routes | where the identity is stored |
 | media sockets, decryption, RTP, framing | where a renderer comes from |
-| timestamps, pacing, volume conversion | how the PIN and errors are shown |
+| timestamps, pacing, volume conversion | how the password and errors are shown |
 | a `log` record for everything that happens | which records are printed, and to what |
 
 The library opens no file of its own, reads no environment variable and prints nothing. The
@@ -55,8 +55,7 @@ Three fields decide what a program has to do around `run`:
   recognisable to clients that paired with it before, so a program stores it.
 - `clients` is the set of already verified client keys, and `on_client` is called when one
   joins. A program reads and writes that list.
-- `on_pin` is called with the one-time PIN as it is drawn. It is the one thing a person at the
-  keyboard has to see, and the library does not print.
+- `password` and `on_password_challenge` configure the digest challenge for protected requests.
 
 `run` serves clients until Ctrl+C. A program that owns the stop condition - a test, a service
 manager, an embedded controller - calls `serve(config, shutdown)` instead; it returns `Ok(())`
@@ -102,8 +101,8 @@ Version 0.3.2. The 0.3.1 release is the previous one; this patch bounds the wait
 frame after a queue overflow, and the changes are in the changelog.
 
 The protocol path is exercised by real-socket integration tests, property tests and synthetic
-packet vectors. A real-device matrix (iPhone/iPadOS/macOS, AirPlay 1 and 2, pairing, mirroring
-and audio) is still outstanding, so a live network deployment should be treated as a test
+packet vectors. A real-device matrix (iPhone/iPadOS/macOS, AirPlay 1 and 2, mirroring and audio)
+is still outstanding, so a live network deployment should be treated as a test
 deployment, not as a production claim. CI covers Linux, Windows and the 1.85 minimum.
 
 Version 1.0 is the point where the API is frozen, after that device evidence exists.

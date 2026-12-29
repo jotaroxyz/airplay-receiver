@@ -51,9 +51,9 @@ speaks RTSP over it.
 
 1. `GET /info` returns the same text record the receiver advertises, so a client that read
    it either way sees one advertisement.
-2. `POST /pair-verify` proves the client holds the key it paired with. A client that has
-   never paired uses `POST /pair-setup`, where the SRP exchange and a PIN on screen prove
-   the user is in the room.
+2. `POST /pair-verify` proves the client holds the key it presented. A client can start with
+   `POST /pair-setup`, which answers with the receiver's public key; this crate has no
+   PIN/SRP pairing flow.
 3. `POST /fp-setup` is the FairPlay handshake a mirroring client expects before it will
    send encrypted video.
 4. `SETUP` names the streams. The reply carries the ports the receiver bound, and the
@@ -166,8 +166,8 @@ frame is a few hundred bytes, and its timestamps are what a renderer paces again
 
 `receiver::run` is async and serves every connection on the caller's Tokio runtime. Blocking
 work has threads: the video writer (which owns the renderer's video stream), the audio writer
-(which owns the renderer's audio stream and applies flushes), the mDNS advertiser, and the thread that watches for a
-pending PIN. A renderer is therefore shared between the audio and video threads and must be
+(which owns the renderer's audio stream and applies flushes) and the mDNS advertiser. A renderer
+is therefore shared between the audio and video threads and must be
 `Send + Sync`; its streams are moved onto the thread that writes them, and `push` may block.
 
 The control connection itself never blocks on a renderer: it updates state, answers requests,
@@ -189,7 +189,8 @@ writes frames out.
 
 The receiver registers both `_raop._tcp` and `_airplay._tcp` and fills their text records
 with what a current client reads. Those values are load-bearing rather than cosmetic: bit 27
-of the feature bitmap, for example, picks which client-pairing protocol the client uses.
+of the feature bitmap, for example, picks which client-pairing protocol the client uses, and
+this copy leaves it clear because it has no PIN pairing.
 Values are pinned field by field in the tests, and they were taken from a running receiver
 rather than from a header, because a header records what a build starts from and the program
 may change it before advertising.
@@ -198,22 +199,16 @@ may change it before advertising.
 
 These are the limits a program should know before exposing a receiver:
 
-- The control protocol is RTSP in the clear. A PIN or password authenticates the control
+- The control protocol is RTSP in the clear. A password authenticates the control
   connection to the receiver; it does not encrypt the session, and it is not a substitute
   for network isolation.
-- The `clients` list is an access predicate only while a PIN is configured, because that is
-  when `/pair-verify` can use it without locking out a first legacy client. With the PIN
-  disabled it is a record of verified keys, not an allow-list. A program that needs a real
-  allow-list enforces it before accepting the connection.
-- `/pair-pin-start` is reachable without authentication, as the protocol defines it. The
-  pending PIN is bounded by the failure count and the 30-second lockout, so this endpoint
-  does not give an unauthenticated peer an unbounded guessing oracle, but it can still make
-  a PIN appear on screen.
+- The `clients` list is a record of verified keys, not an allow-list. A program that needs a
+  real allow-list enforces it before accepting the connection.
 - Media source filtering is by host: UDP datagrams and the mirror TCP connection must come
   from the session's control host. It is not a per-process or per-port boundary; another
   process on the same host shares that address.
 - `ClientPolicy` and the `deviceID` a client sends are routing hints, not proof of identity:
-  a peer chooses that value. Pairing keys and the PIN/password are what authenticate.
+  a peer chooses that value. Pairing keys and the password are what authenticate.
 - The audio and video dumps are diagnostics. They are fed through bounded queues, so a slow
   disk can drop diagnostic frames; they never make the receive loop wait. A trace line
   carries headers and status, never a body, a key or a signature.

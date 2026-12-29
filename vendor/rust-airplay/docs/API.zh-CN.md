@@ -66,11 +66,10 @@ rust_airplay::run(config).await?;
 | `advertise` | `bool` | 是否注册 mDNS 记录；关闭后客户端必须被直接告知地址 |
 | `seed` | `[u8; 32]` | 所有身份密钥派生的秘密；同一种子让接收端跨重启保持可识别 |
 | `device_id` | `Option<String>` | 要广播的硬件地址；`None` 时从种子派生 |
-| `pin` | `PinMode` | `Disabled`、`OneTime` 或 `Fixed(数字)`。PIN 通过 `on_pin` 报告 |
 | `password` | `Option<String>` | 设置后 `SETUP` 以及会改变或读取会话参数的 `SET_PARAMETER`、`GET_PARAMETER`、`FLUSH` 都要校验 digest 口令 |
 | `audio_codec` | `AudioCodec` | 客户端从未在 `SETUP` 中声明 `ct` 时使用的编码；有声明时以声明为准 |
 | `renderer` | `Arc<dyn Renderer>` | 由什么播放媒体 |
-| `clients` | `Arc<Mutex<HashSet<[u8; 32]>>>` | 已验证的客户端密钥；启动时读取，验证通过时追加。配置 PIN 时这张表还决定客户端能否免配对直接 verify；PIN 关闭时 legacy setup 是唯一入口，此表只作记录 |
+| `clients` | `Arc<Mutex<HashSet<[u8; 32]>>>` | 已验证的客户端密钥；验证通过时追加；只作记录，不是访问谓词 |
 | `debug_setup_body` | `bool` | 把描述后的 `SETUP` body 放进 `SetupRequest::debug_body`；默认关闭，因为 body 携带媒体密钥 |
 | `on_client` | `Option<ClientCallback>` | 客户端首次验证通过时调用，供调用方持久化密钥 |
 | `trace_log` | `Option<PathBuf>` | 设置后把请求轨迹追加到这里 |
@@ -81,7 +80,6 @@ rust_airplay::run(config).await?;
 | `initial_volume` | `Volume` | 会话起始的线性增益；默认为 1.0 |
 | `volume_curve` | `VolumeCurve` | 客户端的 dB 如何变成该增益：平坦或锥形，`-30..0` 区间可重映射 |
 | `log_streaming_reports` | `bool` | 把客户端每秒一次的流报告写入日志 |
-| `on_pin` | `Option<PinCallback>` | 一次性 PIN 生成时由后台线程调用 |
 | `on_artwork` | `Option<ArtworkCallback>` | 客户端发送封面图时调用，给出内容类型与字节 |
 | `on_metadata` | `Option<MetadataCallback>` | 客户端发送 DMAP 列表时调用；`media::dmap::text` 可转成行 |
 | `on_remote_control` | `Option<RemoteControlCallback>` | 请求携带 `DACP-ID` 与 `Active-Remote` 时调用 |
@@ -93,11 +91,10 @@ rust_airplay::run(config).await?;
 | `feedback_timeout` | `Option<Duration>` | 客户端停止发送 `/feedback` 后关闭会话 |
 
 回调类型都是 `Arc<dyn Fn(..) + Send + Sync>`，在遇到事件的那个线程上调用：`on_client` 在验证
-客户端的连接上调用，`on_pin` 在监视待定 PIN 的线程上调用。耗时或阻塞的工作应交给另一个线程。
+客户端的连接上调用。耗时或阻塞的工作应交给另一个线程。
 
-`ClientPolicy` 与客户端发送的 `deviceID` 是路由提示，不是认证：值由 peer 选择。`clients` 表只在
-配置 PIN 时约束 `/pair-verify`；PIN 关闭时它只是记录，不是 allow-list。按协议
-`/pair-pin-start` 无需认证即可访问，但失败次数与 30 秒锁定给它设了界。媒体数据报按会话的
+`ClientPolicy` 与客户端发送的 `deviceID` 是路由提示，不是认证：值由 peer 选择。`clients` 表
+只是记录，不是 allow-list。媒体数据报按会话的
 **host** 过滤，不是按进程或端口过滤。
 
 ## 渲染器契约
@@ -158,7 +155,7 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 | `server::ServerConfig` | 绑定地址、连接上限、空闲超时、顶替、反馈超时 |
 | `server::RouteHandlers` | 一条连接的 RTSP 路由，以及程序安装的回调 |
 | `server::DeviceIdentity` | 客户端读到的名字、型号、地址与公钥 |
-| `server::PinMode`、`server::PairingState` | PIN 策略与接收端级配对服务 |
+| `server::PairingState` | 接收端级配对身份与口令策略 |
 | `server::SetupPorts`、`SetupRequest`、`SetupStream` | `SETUP` 承诺了什么、客户端要求了什么 |
 | `server::Display` | `/info` 中广播的屏幕几何 |
 | `server::ClientPolicy` | 允许与拒绝名单，在 `SETUP` 时应用 |
@@ -172,7 +169,7 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 
 | 类型 | 用途 |
 | --- | --- |
-| `discovery::Protection` | 客户端需要 PIN、口令，还是什么都不需要 |
+| `discovery::Protection` | 客户端需要口令，还是什么都不需要 |
 | `discovery::Advertisement` | 某个身份的 `_raop._tcp` 与 `_airplay._tcp` 记录 |
 | `discovery::Advertiser` | 注册与注销它们，并保留完整名称 |
 | `discovery::DiscoveryError` | 注册失败的原因 |
@@ -194,7 +191,7 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 
 ## 原语
 
-`plist`、`wire`、`rtp`、`ntp`、`crypto`、`fairplay`、`srp` 是上面模块所依赖的协议原语。它们
+`plist`、`wire`、`rtp`、`ntp`、`crypto`、`fairplay` 是上面模块所依赖的协议原语。它们
 公开，是因为测试、工具或协议实验可能只需要其中一个；每个都记录了自己的边界与错误情形，不会悄悄
 规范化输入。
 
@@ -203,8 +200,7 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 库只写 `log` 记录，从不打印。`info` 是会话进度（接收端、端口、广播名、流打开），`warn` 是出错
 的会话，`debug` 是包级细节。程序没有安装 logger 时什么都不会出现。
 
-有两样东西不是日志：PIN 通过 `on_pin` 到达，阻止启动的错误是返回的 `Error`。程序可以按自己的
-方式打印它们。
+阻止启动的错误是返回的 `Error`；程序可以按自己的方式打印它。
 
 ## 程序职责
 
@@ -212,7 +208,6 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 | --- | --- |
 | 协议、媒体、时序 | 种子与客户端名单存在哪里 |
 | 何时打开或冲刷一条流 | 用什么播放 |
-| PIN 是什么 | PIN 怎么显示 |
 | 一条轨迹包含什么 | 轨迹写到哪里 |
 
 持久化种子与客户端名单的程序，得到的是跨重启保持可识别的接收端；不持久化的程序，得到的是每次
@@ -222,7 +217,7 @@ H.264——而且在第一帧之前就已知，因为客户端的 codec 包先�
 
 版本 0.3.2。0.3.1 是上一个发布版；这个补丁给"溢出后等待关键帧"加上超时，变化记录在 CHANGELOG 中。
 1.0 是 API 冻结的节点。
-会增长的公开类型——`Config`、`ServerConfig`、`SetupRequest`、编码枚举、`RenderError`、`PinMode`
+会增长的公开类型——`Config`、`ServerConfig`、`SetupRequest`、编码枚举、`RenderError`
 与 `SessionAuth`——都标了 `#[non_exhaustive]`：通过构造器或默认值创建它们，匹配枚举时保留通配
 分支。这样后续版本增加字段或变体就不会破坏调用方。许可证为 GPL-3.0-or-later。
 

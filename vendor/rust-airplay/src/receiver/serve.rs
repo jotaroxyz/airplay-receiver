@@ -3,12 +3,11 @@
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::discovery::{Advertisement, Advertiser, Protection};
 use crate::render::AudioCodec;
 use crate::server::{
-    DeviceIdentity, PairingState, PinMode, RouteHandlers, Server, ServerConfig, SetupPorts,
+    DeviceIdentity, PairingState, RouteHandlers, Server, ServerConfig, SetupPorts,
 };
 
 use super::Config;
@@ -49,7 +48,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let seed = config.seed;
-    // One stop edge for every loop: the control plane, the media loops and the PIN watcher.
+    // One stop edge for every loop: the control plane and the media loops.
     let (stop_sender, stopping) = tokio::sync::watch::channel(false);
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
@@ -62,22 +61,8 @@ where
         .clone()
         .unwrap_or_else(|| derived_device_id(&seed));
 
-    // A client a previous session verified may start `/pair-verify` on a fresh connection;
-    // one that never completed a session is not known yet, which is the honest limit of
-    // remembering keys only once a session carries them.
     let known = Arc::clone(&config.clients);
-
-    let mut state = PairingState::new(seed, config.pin);
-    // The remembered-client list gates `/pair-verify` only while a PIN is configured.
-    // With the PIN disabled the legacy `/pair-setup` is the only way a first client can
-    // join, so treating the list as an access control there would lock out every new
-    // client; the list is still recorded and reported.
-    if config.pin != PinMode::Disabled {
-        state = state.with_client_registered({
-            let known = Arc::clone(&known);
-            move |key| lock(&known).contains(key)
-        });
-    }
+    let mut state = PairingState::new(seed);
     if let Some(password) = config.password.as_deref() {
         state = state.with_password(password);
     }
@@ -87,8 +72,9 @@ where
     let state = Arc::new(state);
     let public_key = state.identity_public();
 
+    let features = config.features.unwrap_or(crate::server::DEFAULT_FEATURES);
     let identity = DeviceIdentity {
-        features: config.features.unwrap_or(crate::server::DEFAULT_FEATURES),
+        features,
         width: config.display.width,
         height: config.display.height,
         refresh_rate: config.display.refresh_rate,
@@ -97,10 +83,10 @@ where
         initial_volume: airplay_volume(config.initial_volume.fraction(), config.volume_curve),
         ..DeviceIdentity::new(&device_id, &config.name, public_key.to_vec())
     };
-    let protection = match (config.pin, &config.password) {
-        (PinMode::Disabled, None) => Protection::None,
-        (PinMode::Disabled, Some(_)) => Protection::Password,
-        _ => Protection::Pin,
+    let protection = if config.password.is_some() {
+        Protection::Password
+    } else {
+        Protection::None
     };
 
     // The volume is set once, before a session opens: a renderer is told what level to
@@ -139,7 +125,6 @@ where
     log::info!("control   {address}");
     log::info!("identity  {}", hex(&public_key));
     match protection {
-        Protection::Pin => log::info!("pairing   PIN required, watch this console"),
         Protection::Password => log::info!("pairing   password required"),
         Protection::None => log::info!("pairing   open (legacy pairing only)"),
     }
@@ -181,28 +166,6 @@ where
         log::info!("advertisement disabled; clients must be told the control address");
         None
     };
-
-    // The PIN only exists once a client asks for one, so it is printed when it
-    // appears rather than up front.
-    let pin_state = Arc::clone(&state);
-    let pin_stop = stopping.clone();
-    let on_pin = config.on_pin.clone();
-    std::thread::spawn(move || {
-        let mut shown: Option<String> = None;
-        while !*pin_stop.borrow() {
-            let pin = pin_state.pending_pin();
-            if pin != shown {
-                if let Some(pin) = pin.as_deref() {
-                    log::debug!("pairing   a PIN is pending");
-                    if let Some(callback) = &on_pin {
-                        callback(pin);
-                    }
-                }
-                shown = pin;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    });
 
     let handlers_state = Arc::clone(&state);
     log::info!("waiting for a client");

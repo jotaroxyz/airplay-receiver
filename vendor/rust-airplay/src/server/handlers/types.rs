@@ -186,23 +186,9 @@ pub const DEFAULT_SOURCE_VERSION: &str = "220.68";
 
 /// AirPlay feature bitmap a receiver advertises by default.
 ///
-/// **Bit 27 is the one that decides how a client connects**, and it is worth being exact
-/// about. says what it is:
-///
-/// > bit 27 of Features determines whether the AirPlay2 client-pairing protocol will be
-/// > used (1) or not (0)
-///
-/// AirPlay leaves it clear (`setup_legacy_pairing = false`,
-///) and advertises `0x527FFEE6`, which was read back from
-/// a running receiver with `dns-sd` rather than taken from a header. With the bit set a
-/// client is told to use the older pairing protocol, and iOS does: it starts
-/// `/pair-pin-start` and `/pair-setup-pin`, and only after that has failed or timed out
-/// does it settle on the modern flow. That is the wait between tapping a receiver and
-/// seeing a picture — a real device's log showed the pin flow answering `470` at the second
-/// step, which is a protocol it was told to try and this crate does not complete.
-///
-///'s `0x5A7FFEE6` is the value before adjusts it; the running
-/// receiver is what matters, and it says `0x527FFEE6`.
+/// Bit 27, which selects the legacy pairing flow, is clear: this receiver does not
+/// implement it. An explicit [`super::Config::features`](crate::receiver::Config)
+/// override is used unchanged.
 pub const DEFAULT_FEATURES: u64 = 0x527F_FEE6;
 
 /// Pairing identity the protocol advertises.

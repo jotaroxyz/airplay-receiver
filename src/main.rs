@@ -3,7 +3,6 @@
 mod decoder;
 mod identity;
 mod logging;
-mod pairing;
 mod renderer;
 mod scaler;
 mod state;
@@ -13,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rust_airplay::Config;
-use rust_airplay::server::PinMode;
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -47,31 +45,18 @@ fn main() {
 
 fn run(exe_dir: &Path) -> Result<(), String> {
     let _instance = acquire_single_instance()?;
-    let code = pairing::generate_code()
-        .map_err(|error| format!("cannot generate pairing code: {error}"))?;
     let seed = identity::load_or_create_seed(&exe_dir.join("airplay-receiver.state"))?;
     let receiver_name = ui::computer_name();
     log::info!("advertising as {receiver_name:?}");
 
-    let shared = Arc::new(SharedState::new(receiver_name.clone(), code.clone()));
+    let shared = Arc::new(SharedState::new(receiver_name.clone()));
     ui::init(Arc::clone(&shared))?;
 
-    let mut config = Config::new(
+    let config = Config::new(
         receiver_name,
         seed,
         Arc::new(DesktopRenderer::new(Arc::clone(&shared))),
     );
-    config.pin = PinMode::Disabled;
-    config.password = Some(code);
-    config.on_pin = None;
-    let challenge_shared = Arc::clone(&shared);
-    config.on_password_challenge = Some(Arc::new(move |fresh| {
-        if fresh {
-            pairing::rotate_code(&challenge_shared)
-        } else {
-            pairing::refresh_code(&challenge_shared)
-        }
-    }));
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let receiver_shared = Arc::clone(&shared);

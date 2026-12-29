@@ -14,28 +14,21 @@ pub(crate) struct SessionKeys {
     /// Public key the client presented in the verified exchange.
     ///
     /// It is *claimed* rather than proven: the signature only shows that the
-    /// peer holds the matching private key. Whether that client may be served is
-    /// the caller's registration decision.
+    /// peer holds the matching private key.
     pub(crate) client_identity: Option<[u8; ED25519_KEY_SIZE]>,
 }
 
 /// Pairing exchange of one connection, the protocol's `raop_conn_t::session`.
 ///
-/// Temporary material — the SRP context, the session key of a verified proof,
-/// the X25519 key pair and the key the client presented — belongs to the client
-/// that opened the connection and is dropped with it.
+/// Temporary material — the X25519 key pair and the key the client presented —
+/// belongs to the client that opened the connection and is dropped with it.
 pub(crate) struct PairingSession {
     shared: Arc<PairingState>,
     pub(super) status: Status,
-    srp: Option<AppleSrpServer>,
-    session_key: Option<[u8; APPLE_SESSION_KEY_SIZE]>,
     pub(super) client_public_key: Option<[u8; ED25519_KEY_SIZE]>,
     ecdh_public: Option<[u8; X25519_KEY_SIZE]>,
     ecdh_client_public: Option<[u8; X25519_KEY_SIZE]>,
     ecdh_shared: Option<[u8; X25519_KEY_SIZE]>,
-    pub(super) registration_refused: bool,
-    setup_pin_attempts: usize,
-    pin_verified: bool,
 }
 
 impl PairingSession {
@@ -44,26 +37,11 @@ impl PairingSession {
         Self {
             shared,
             status: Status::Initial,
-            srp: None,
-            session_key: None,
             client_public_key: None,
             ecdh_public: None,
             ecdh_client_public: None,
             ecdh_shared: None,
-            registration_refused: false,
-            setup_pin_attempts: 0,
-            pin_verified: false,
         }
-    }
-
-    /// `/pair-pin-start`: `raop_handler_pairpinstart`.
-    ///
-    /// The protocol adds nothing to the reply;
-    /// the PIN reaches the user through [`PairingState::pending_pin`], which
-    /// keeps the display out of the handler and out of any held lock.
-    pub(crate) fn pin_start(&mut self) -> Result<PairingReply, PairingError> {
-        self.shared.start_pin()?;
-        Ok(PairingReply::Silence)
     }
 
     /// The receiver-wide state this connection pairs against.
@@ -75,9 +53,6 @@ impl PairingSession {
     pub(crate) fn authentication(&self) -> SessionAuth {
         if self.status == Status::Finished {
             return SessionAuth::Verified;
-        }
-        if self.pin_verified {
-            return SessionAuth::PinVerified;
         }
         if matches!(self.status, Status::Setup | Status::Handshake) {
             return SessionAuth::LegacySetup;
@@ -104,158 +79,6 @@ impl PairingSession {
         })
     }
 
-    /// `/pair-setup-pin`: `raop_handler_pairsetup_pin`.
-    ///
-    /// The three steps are told apart by the keys they carry, in the order
-    /// the protocol tests them.
-    pub(crate) fn setup_pin(&mut self, body: &[u8]) -> Result<PairingReply, PairingError> {
-        // The protocol parses with `plist_from_bin`, so an
-        // XML property list is refused even though the plist layer could read it.
-        if !body.starts_with(b"bplist00") {
-            return Err(PairingError::NotPlist);
-        }
-        let request = Plist::parse(body).map_err(|_| PairingError::NotPlist)?;
-        let method = request.get("method").and_then(plist::Value::as_string);
-        let user = request.get("user").and_then(plist::Value::as_string);
-        if let (Some(method), Some(user)) = (method, user) {
-            return self.setup_pin_one(method, user);
-        }
-        let public_key = request.get("pk").and_then(plist::Value::as_data);
-        let proof = request.get("proof").and_then(plist::Value::as_data);
-        if let (Some(public_key), Some(proof)) = (public_key, proof) {
-            return self.setup_pin_two(public_key, proof);
-        }
-        let epk = request.get("epk").and_then(plist::Value::as_data);
-        let auth_tag = request.get("authTag").and_then(plist::Value::as_data);
-        if let (Some(epk), Some(auth_tag)) = (epk, auth_tag) {
-            return self.setup_pin_three(epk, auth_tag);
-        }
-        Err(PairingError::UnexpectedKeys)
-    }
-
-    /// First step: try a PIN, answer with the SRP public value and salt.
-    fn setup_pin_one(&mut self, method: &str, user: &str) -> Result<PairingReply, PairingError> {
-        // The protocol compares with `strncmp(method, "pin", strlen(method))`, so any
-        // prefix of "pin" is accepted and anything else falls through to the
-        // default `200 OK` with no body.
-        if !"pin".starts_with(method) {
-            return Ok(PairingReply::Silence);
-        }
-        let user = user.as_bytes();
-        if user.is_empty() || user.len() > MAX_USERNAME {
-            return Err(PairingError::InvalidLength("pairing user name"));
-        }
-        if self.setup_pin_attempts >= MAX_SETUP_PIN_ATTEMPTS {
-            // Each attempt costs this receiver a modular exponentiation, and
-            // nothing in the request is authenticated yet.
-            return Err(PairingError::AuthenticationFailed);
-        }
-        self.setup_pin_attempts += 1;
-        let pin = self.shared.pin_for_setup()?;
-        let mut salt = [0u8; APPLE_SRP_SALT_SIZE];
-        self.shared.fill_random(&mut salt)?;
-        let mut private_b = [0u8; 32];
-        self.shared.fill_random(&mut private_b)?;
-        let server =
-            AppleSrpServer::new(user, &pin, &salt, &private_b).map_err(PairingError::Srp)?;
-        // The client's public value is not known yet, so the answer needs the
-        // server public value on its own.
-        let public = server.server_public().map_err(PairingError::Srp)?;
-        self.srp = Some(server);
-        self.session_key = None;
-        self.client_public_key = None;
-        Ok(PairingReply::Plist(plist::dictionary([
-            ("pk", plist::Value::Data(public)),
-            ("salt", plist::Value::Data(salt.to_vec())),
-        ])))
-    }
-
-    /// Second step: check the client proof and answer with the server proof.
-    fn setup_pin_two(
-        &mut self,
-        public_key: &[u8],
-        proof: &[u8],
-    ) -> Result<PairingReply, PairingError> {
-        let Some(server) = self.srp.as_ref() else {
-            return Err(PairingError::OutOfOrder("pair-setup-pin step 1"));
-        };
-        if public_key.is_empty() || public_key.len() > MAX_SRP_PUBLIC {
-            return Err(PairingError::InvalidLength("SRP client public key"));
-        }
-        if proof.len() != APPLE_SRP_HASH_SIZE {
-            return Err(PairingError::InvalidLength("SRP client proof"));
-        }
-        let response = match server.respond(public_key) {
-            Ok(response) => response,
-            Err(error) => {
-                self.srp = None;
-                self.shared.record_failure();
-                return Err(PairingError::Srp(error));
-            }
-        };
-        // The SRP context is spent either way: the protocol keeps its own until the
-        // next step and then frees it, so a retry of this step crashes it.
-        self.srp = None;
-        if !constant_time_proof_eq(&response.expected_proof, proof) {
-            self.shared.record_failure();
-            return Err(PairingError::AuthenticationFailed);
-        }
-        self.session_key = Some(response.session_key);
-        Ok(PairingReply::Plist(plist::dictionary([(
-            "proof",
-            plist::Value::Data(response.server_proof.to_vec()),
-        )])))
-    }
-
-    /// Third step: exchange the long-term public keys.
-    fn setup_pin_three(
-        &mut self,
-        epk: &[u8],
-        auth_tag: &[u8],
-    ) -> Result<PairingReply, PairingError> {
-        // The session key only exists once step 2 verified the proof; the protocol
-        // derives the keys below from the zero-filled key of an unverified
-        // context, which lets a peer skip this check entirely.
-        let Some(session_key) = self.session_key else {
-            return Err(PairingError::OutOfOrder("pair-setup-pin step 2"));
-        };
-        if epk.len() != ED25519_KEY_SIZE {
-            return Err(PairingError::InvalidLength("pairing key exchange key"));
-        }
-        if auth_tag.len() != GCM_TAG_SIZE {
-            return Err(PairingError::InvalidLength("pairing authentication tag"));
-        }
-        let keys = derive_pair_setup_keys(&session_key);
-        let (decrypt_iv, encrypt_iv) = pair_setup_gcm_nonces(&session_key);
-        let client_public =
-            match crypto::aes128_gcm16_decrypt(&keys.key, &decrypt_iv, epk, auth_tag) {
-                Ok(plaintext) if plaintext.len() == ED25519_KEY_SIZE => plaintext,
-                Ok(_) => return Err(PairingError::InvalidLength("pairing key exchange key")),
-                Err(error) => {
-                    // The session key is spent; another attempt starts over.
-                    self.session_key = None;
-                    return Err(PairingError::Crypto(error));
-                }
-            };
-        let identity = self.shared.identity_public();
-        let (sealed, tag) = crypto::aes128_gcm16_encrypt(&keys.key, &encrypt_iv, &identity)
-            .map_err(PairingError::Crypto)?;
-        self.client_public_key = client_public.try_into().ok();
-        self.session_key = None;
-        self.status = Status::Setup;
-        // The client proved the PIN, which is the strongest evidence this
-        // connection can carry until `/pair-verify` finishes.
-        self.pin_verified = true;
-        // A client that just proved it knows the PIN is no longer a refused one,
-        // which is what keeps a legitimate pairing able to verify afterwards.
-        self.registration_refused = false;
-        self.shared.record_success();
-        Ok(PairingReply::Plist(plist::dictionary([
-            ("epk", plist::Value::Data(sealed)),
-            ("authTag", plist::Value::Data(tag.to_vec())),
-        ])))
-    }
-
     /// `/pair-setup`: `raop_handler_pairsetup`.
     ///
     /// The legacy flow carries no secret: the protocol ignores the content of the
@@ -272,29 +95,10 @@ impl PairingSession {
 
     /// `/pair-verify`: `raop_handler_pairverify`.
     pub(crate) fn verify(&mut self, body: &[u8]) -> Result<PairingReply, PairingError> {
-        let mut register_check = false;
         if !self.status.allows_handshake() {
-            if self.shared.pin_mode() == PinMode::Disabled {
-                // The default reply without a body is the client's cue to fall
-                // back to `/pair-setup`.
-                return Ok(PairingReply::Silence);
-            }
-            self.status = Status::Setup;
-            register_check = true;
-        } else if self.registration_refused {
-            // The protocol stops checking the client as soon as the connection is in
-            // its setup state (`:470-477`), so a client it just refused only has
-            // to ask again. A refusal therefore stays for the rest of this
-            // connection, which is what makes an injected registration list an
-            // access control rather than a single-shot gate; a client that
-            // authenticates with the PIN clears it below.
-            register_check = true;
-        }
-        // A legacy `/pair-setup` proves nothing: it only asks for the receiver's public
-        // key. A client that takes that path must still satisfy the registration check,
-        // or the list would be advisory and a caller's access control would not exist.
-        if self.status == Status::Setup && !self.pin_verified {
-            register_check = true;
+            // The default reply without a body is the client's cue to fall
+            // back to `/pair-setup`.
+            return Ok(PairingReply::Silence);
         }
         if body.len() < 4 {
             return Ok(PairingReply::Silence);
@@ -307,7 +111,7 @@ impl PairingSession {
                     // connection's session material is derived from.
                     return Ok(PairingReply::Silence);
                 }
-                self.verify_handshake(body, register_check)
+                self.verify_handshake(body)
             }
             0 => self.verify_finish(body),
             _ => Ok(PairingReply::Silence),
@@ -315,27 +119,12 @@ impl PairingSession {
     }
 
     /// First `/pair-verify` step: start the key exchange and sign our key.
-    fn verify_handshake(
-        &mut self,
-        body: &[u8],
-        register_check: bool,
-    ) -> Result<PairingReply, PairingError> {
+    fn verify_handshake(&mut self, body: &[u8]) -> Result<PairingReply, PairingError> {
         if body.len() != 4 + X25519_KEY_SIZE + ED25519_KEY_SIZE {
             return Ok(PairingReply::Silence);
         }
         let client_ecdh = array::<X25519_KEY_SIZE>(&body[4..36], "pair-verify key exchange key")?;
         let client_identity = array::<ED25519_KEY_SIZE>(&body[36..68], "pair-verify client key")?;
-        if register_check {
-            if let Some(check) = self.shared.client_registered.as_ref() {
-                // Without a predicate the protocol treats every client as registered
-                //; a caller that needs the check
-                // injects one.
-                if !check(&client_identity) {
-                    self.registration_refused = true;
-                    return Ok(PairingReply::Silence);
-                }
-            }
-        }
         let mut private = [0u8; X25519_KEY_SIZE];
         self.shared.fill_random(&mut private)?;
         let public = x25519_public(&private);
@@ -401,22 +190,17 @@ impl fmt::Debug for PairingSession {
         formatter
             .debug_struct("PairingSession")
             .field("status", &self.status)
-            .field("srp", &self.srp.is_some())
-            .field("session_key", &self.session_key.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for PairingSession {
-    /// Overwrites the secrets this connection agreed on.
+    /// Overwrites the secret this connection agreed on.
     ///
     /// The same best-effort caveat as [`PairingState`] applies; the point is that
-    /// a closed connection does not leave its session key or shared secret in a
-    /// buffer that a later connection could reuse.
+    /// a closed connection does not leave its shared secret in a buffer that a
+    /// later connection could reuse.
     fn drop(&mut self) {
-        if let Some(key) = self.session_key.as_mut() {
-            key.fill(0);
-        }
         if let Some(secret) = self.ecdh_shared.as_mut() {
             secret.fill(0);
         }

@@ -16,7 +16,6 @@ use cbc::Decryptor;
 use cipher::{BlockDecryptMut, KeyIvInit, StreamCipher, block_padding::NoPadding};
 use ctr::Ctr128BE;
 use md5::Md5;
-use sha1::Sha1;
 use sha2::{Digest, Sha512};
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 
@@ -52,18 +51,6 @@ impl std::error::Error for CryptoError {}
 #[must_use]
 pub fn sha512_concat(parts: &[&[u8]]) -> [u8; 64] {
     let mut hasher = Sha512::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize().into()
-}
-
-/// Hashes the concatenation of `parts` with SHA-1.
-///
-/// SHA-1 is what the SRP exchange and the legacy pairing transcript use; it is not a choice.
-#[must_use]
-pub fn sha1_concat(parts: &[&[u8]]) -> [u8; 20] {
-    let mut hasher = Sha1::new();
     for part in parts {
         hasher.update(part);
     }
@@ -284,14 +271,6 @@ mod tests {
 
     #[test]
     fn hashes_known_vectors() {
-        assert_eq!(
-            sha1_concat(&[b"abc"]),
-            [
-                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
-                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
-            ]
-            .map(|x| x)
-        );
         assert_eq!(
             md5_concat(&[b"abc"]),
             [

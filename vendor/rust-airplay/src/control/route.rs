@@ -6,10 +6,6 @@
 pub enum Route {
     /// `POST /feedback`
     Feedback,
-    /// `POST /pair-pin-start`
-    PairPinStart,
-    /// `POST /pair-setup-pin`
-    PairSetupPin,
     /// `POST /pair-setup`
     PairSetup,
     /// `POST /pair-verify`

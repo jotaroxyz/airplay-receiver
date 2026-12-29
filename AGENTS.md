@@ -79,7 +79,7 @@ Default section order:
 
 - Windows x64 tray app. The receiver core is the `rust-airplay` crate (patched local copy in `vendor/rust-airplay`) with an OpenH264 H.264 decoder; video is scaled in software and painted with Win32 GDI, and discovery uses the mDNS responder inside `rust-airplay` (no Bonjour, FFmpeg, SDL, GStreamer, or VC++ redistributable).
 - `main.rs` wires startup, single-instance mutex, the receiver thread, and the UI loop. Logs and the identity seed live next to the exe (`airplay-receiver.log`, `airplay-receiver.state`).
-- Pairing is a six-digit code advertised through AirPlay password mode (`PinMode::Disabled` with `Config::password`); the patched `rust-airplay` calls `Config::on_password_challenge(fresh)` on password challenges, rotating the code at the start of a new pairing attempt and raising the desktop popup. The code and digest nonces are receiver-wide, so a retry on the same or a new connection works; the iPhone prompts for the current code as the receiver password. Apple's 4-digit PIN mode is disabled. The tray exposes only Quit, never the code.
+- The receiver runs open: `Config` sets no password or pairing callbacks, and the vendored crate has no PIN/SRP pairing flow, so `SETUP` is served without authentication and the mDNS/`/info` records advertise `Protection::None` (`pw=false`, RAOP `sf=0x4`, feature bit 27 clear). The app has no pairing popup or credential state; an iPhone connects and mirrors without a PIN or password prompt. The tray exposes only Quit, and nothing prompts at startup.
 - The mirror window opens on the first decoded frame of a stream, sizes itself to the picture, adapts to resolution/orientation changes, and shows video only; audio is not played.
 - Release artifacts are built by `scripts/build-installer.ps1`: `dist/airplay-receiver-setup.exe` and `dist/airplay-receiver-portable.exe`.
 - License is GPL-3.0-or-later; keep `LICENSE` and `THIRD_PARTY_NOTICES.md` accurate when dependencies change.
@@ -87,8 +87,8 @@ Default section order:
 
 ## User Preferences
 
-- build for Windows only: a lightweight Rust tray app with a quit action, advertise the desktop/PC name, and show a content-only mirror window after pairing. avoid Linux CI checks; prefer simple, comfortable behavior over polished UI.
-- require the six-digit pairing code before mirroring. check it through the iPhone's native AirPlay password flow since the native PIN flow only supports digits. rotate the code for each new pairing attempt and show the current code only in a desktop popup opened by pairing attempts; keep the code stable across retries of that attempt; the tray only needs Quit.
+- build for Windows only: a lightweight Rust tray app with a quit action, advertise the desktop/PC name, and show a content-only mirror window after connecting. avoid Linux CI checks; prefer simple, comfortable behavior over polished UI.
+- connect without any PIN or password prompt: keep the receiver open so an iPhone mirrors directly; no pairing popup or startup prompt; the tray only needs Quit.
 - ship a single-file portable `.exe` and a per-user installer under `%LOCALAPPDATA%\jotaroxyz\airplay-receiver`. the installer asks for desktop and/or Start menu shortcuts (Start menu default on, desktop default off). uninstall removes the whole `airplay-receiver` folder and its shortcuts while preserving `%LOCALAPPDATA%\jotaroxyz` and its other contents.
 - `/SOURCE/` is an ignored local reference: inspect only; do not copy, vendor, or import files from it.
 

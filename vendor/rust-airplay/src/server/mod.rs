@@ -52,8 +52,8 @@ pub use handlers::{
     RouteHandlers, STATUS_FLAGS, SetParameter, SetupPorts, SetupRequest, SetupStream,
 };
 pub use pairing::{
-    MAX_PIN_FAILURES, OsRandom, PairingError, PairingState, PasswordChallengeCallback, PinMode,
-    RandomError, RandomSource, SessionAuth,
+    OsRandom, PairingError, PairingState, PasswordChallengeCallback, RandomError, RandomSource,
+    SessionAuth,
 };
 
 /// Connections the protocol serves at the same time

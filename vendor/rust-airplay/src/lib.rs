@@ -37,7 +37,7 @@
 //! | [`receiver`] | the whole receiver as one call: [`receiver::run`] and [`receiver::Config`] |
 //! | [`discovery`] | the mDNS service a client finds |
 //! | [`server`] | the RTSP control connection and the routes it serves |
-//! | [`pairing`], [`fairplay`], [`crypto`], [`srp`] | how a client proves who it is |
+//! | [`pairing`], [`fairplay`], [`crypto`] | how a client proves who it is |
 //! | [`media`] | media sockets, decryption, RTP, framing and pacing |
 //! | [`render`] | the backend boundary and the values that cross it |
 //! | [`control`], [`wire`], [`plist`], [`rtp`], [`ntp`] | protocol primitives the layers above are built from |
@@ -56,7 +56,7 @@
 //! so one receiver process serves a client that reconnects.
 //!
 //! The crate does not print and does not touch the filesystem. It reports through the `log`
-//! crate, and everything a program would otherwise have to know - the PIN, artwork, metadata,
+//! crate, and everything a program would otherwise have to know - the password, artwork, metadata,
 //! the client list, where a trace goes - is a value or a callback on [`receiver::Config`].
 //!
 //! # Logging
@@ -116,12 +116,11 @@ pub mod receiver;
 pub mod render;
 pub mod rtp;
 pub mod server;
-pub mod srp;
 pub mod wire;
 
 pub use receiver::{
-    ArtworkCallback, Config, Error as ReceiverError, MetadataCallback, PinCallback,
-    RemoteControlCallback, run, serve,
+    ArtworkCallback, Config, Error as ReceiverError, MetadataCallback, RemoteControlCallback,
+    run, serve,
 };
 pub use render::{
     AudioCodec, AudioConfig, AudioFrame, AudioStream, NullRenderer, RenderError, Renderer,

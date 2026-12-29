@@ -35,42 +35,6 @@ pub fn derive_pair_verify_keys(shared_secret: &[u8; X25519_KEY_SIZE]) -> PairVer
     }
 }
 
-/// Key and IV of `/pair-setup-pin` step 3, derived from the SRP session key
-/// # Examples
-///
-/// ```
-/// use rust_airplay::pairing::derive_pair_setup_keys;
-///
-/// let keys = derive_pair_setup_keys(&[0x33; 32]);
-/// assert_eq!(keys.key.len(), 16);
-/// assert_ne!(keys.key, keys.iv);
-/// ```
-pub fn derive_pair_setup_keys(session_key: &[u8]) -> PairVerifyKeys {
-    let key_hash = sha512_concat(&[b"Pair-Setup-AES-Key", session_key]);
-    let iv_hash = sha512_concat(&[b"Pair-Setup-AES-IV", session_key]);
-    PairVerifyKeys {
-        key: key_hash[..16].try_into().unwrap(),
-        iv: iv_hash[..16].try_into().unwrap(),
-    }
-}
-
-/// Pair-Setup AES-GCM nonces of `/pair-setup-pin` step 3, decrypt first.
-///
-/// Both directions derive one base IV from the `Pair-Setup-AES-IV` label and the
-/// SRP session key. The client's key exchange key is decrypted with the base IV
-/// incremented by one and the reply is encrypted with it incremented by two
-/// ( and `:635-637`, where the second
-/// increment is the undocumented nonce adjustment). Neither nonce travels on the
-/// wire.
-pub fn pair_setup_gcm_nonces(session_key: &[u8]) -> ([u8; 16], [u8; 16]) {
-    let base = derive_pair_setup_keys(session_key).iv;
-    let mut decrypt = base;
-    decrypt[15] = decrypt[15].wrapping_add(1);
-    let mut encrypt = base;
-    encrypt[15] = encrypt[15].wrapping_add(2);
-    (decrypt, encrypt)
-}
-
 /// Key and IV a stream of one audio session uses, derived from the session's
 /// audio key and connection identifier (
 /// labels its stream material the same way).

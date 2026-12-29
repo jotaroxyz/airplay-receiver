@@ -5,23 +5,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FONT_WEIGHT, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetDC, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT, WHITE_BRUSH,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+    GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -38,14 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
     WM_ENDSESSION, WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE,
-    WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::scaler::Scaler;
 use crate::state::{
-    FrameStore, MSG_MIRROR_CLOSE, MSG_MIRROR_FRAME, MSG_MIRROR_SHOW, MSG_PAIRING_SHOW,
-    MSG_SERVER_FAILED, MSG_SERVER_STOPPED, MSG_TRAY, SharedState,
+    FrameStore, MSG_MIRROR_CLOSE, MSG_MIRROR_FRAME, MSG_MIRROR_SHOW, MSG_SERVER_FAILED,
+    MSG_SERVER_STOPPED, MSG_TRAY, SharedState,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -58,7 +54,6 @@ struct Ui {
     mirror_hwnd: AtomicIsize,
     mirror_frame_width: AtomicU32,
     mirror_frame_height: AtomicU32,
-    pairing_hwnd: AtomicIsize,
     quitting: AtomicBool,
     taskbar_created_msg: u32,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
@@ -283,7 +278,6 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
     let icon = unsafe { app_icon() };
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let black = unsafe { black_brush() };
-    let white = unsafe { white_brush() };
 
     let tray_class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -311,16 +305,6 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
     if unsafe { RegisterClassExW(&mirror_class) } == 0 {
         return Err("cannot register mirror window class".to_string());
     }
-    let pairing_class = WNDCLASSEXW {
-        lpfnWndProc: Some(pairing_wndproc),
-        hbrBackground: white,
-        lpszClassName: w!("AirPlayPairingWindow"),
-        ..tray_class
-    };
-    if unsafe { RegisterClassExW(&pairing_class) } == 0 {
-        return Err("cannot register pairing window class".to_string());
-    }
-
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     UI.set(Ui {
         shared: Arc::clone(&shared),
@@ -329,7 +313,6 @@ pub fn init(shared: Arc<SharedState>) -> Result<(), String> {
         mirror_hwnd: AtomicIsize::new(0),
         mirror_frame_width: AtomicU32::new(0),
         mirror_frame_height: AtomicU32::new(0),
-        pairing_hwnd: AtomicIsize::new(0),
         quitting: AtomicBool::new(false),
         taskbar_created_msg,
         shutdown: Mutex::new(None),
@@ -490,10 +473,6 @@ unsafe fn finish_quit(ui: &'static Ui) {
     if mirror != 0 {
         let _ = unsafe { DestroyWindow(raw_hwnd(mirror)) };
     }
-    let pairing = ui.pairing_hwnd.swap(0, Ordering::AcqRel);
-    if pairing != 0 {
-        let _ = unsafe { DestroyWindow(raw_hwnd(pairing)) };
-    }
     unsafe { remove_tray_icon(ui) };
     let tray = ui.tray_hwnd.load(Ordering::Acquire);
     if tray != 0 {
@@ -509,60 +488,6 @@ fn handle_server_failed(ui: &'static Ui) {
     log::error!("receiver failed: {message}");
     error_box(&format!("AirPlay Receiver could not run.\n\n{message}"));
     unsafe { finish_quit(ui) };
-}
-
-fn is_mirror_visible(ui: &'static Ui) -> bool {
-    let mirror = ui.mirror_hwnd.load(Ordering::Acquire);
-    mirror != 0 && unsafe { IsWindowVisible(raw_hwnd(mirror)) }.as_bool()
-}
-
-fn show_pairing(ui: &'static Ui) {
-    if is_mirror_visible(ui) {
-        return;
-    }
-    let existing = ui.pairing_hwnd.load(Ordering::Acquire);
-    let hwnd = if existing == 0 {
-        let Some(hwnd) = create_pairing_window(ui) else {
-            return;
-        };
-        ui.pairing_hwnd.store(hwnd_raw(hwnd), Ordering::Release);
-        hwnd
-    } else {
-        raw_hwnd(existing)
-    };
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            log::info!("showing pairing code");
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
-        let _ = SetForegroundWindow(hwnd);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-fn hide_pairing(ui: &'static Ui) {
-    let pairing = ui.pairing_hwnd.load(Ordering::Acquire);
-    if pairing != 0 {
-        let _ = unsafe { ShowWindow(raw_hwnd(pairing), SW_HIDE) };
-    }
 }
 
 fn work_area() -> RECT {
@@ -585,49 +510,6 @@ fn work_area() -> RECT {
         right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
         bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
     }
-}
-
-fn create_pairing_window(ui: &'static Ui) -> Option<HWND> {
-    let module = unsafe { GetModuleHandleW(None) }.ok()?;
-    let work = work_area();
-    let scale = f64::from(unsafe { GetDpiForSystem() }.max(96)) / 96.0;
-    let client_width = (400.0 * scale).round() as i32;
-    let client_height = (210.0 * scale).round() as i32;
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: client_width,
-        bottom: client_height,
-    };
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    unsafe {
-        let _ = AdjustWindowRectEx(&mut rect, style, false, Default::default());
-    }
-    let window_width = rect.right - rect.left;
-    let window_height = rect.bottom - rect.top;
-    let work_width = (work.right - work.left).max(1);
-    let work_height = (work.bottom - work.top).max(1);
-    let x = work.left + (work_width - window_width) / 2;
-    let y = work.top + (work_height - window_height) / 2;
-    let title = wide(&format!("{} - Pairing Code", ui.shared.receiver_name));
-    let hwnd = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("AirPlayPairingWindow"),
-            PCWSTR(title.as_ptr()),
-            style,
-            x,
-            y,
-            window_width,
-            window_height,
-            None,
-            None,
-            Some(HINSTANCE(module.0)),
-            None,
-        )
-    }
-    .ok()?;
-    Some(hwnd)
 }
 
 fn show_mirror(ui: &'static Ui, stream_id: u64) {
@@ -674,7 +556,6 @@ fn show_mirror(ui: &'static Ui, stream_id: u64) {
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
-    hide_pairing(ui);
 }
 
 fn mirror_client_size(frame_width: u32, frame_height: u32) -> (i32, i32) {
@@ -817,89 +698,6 @@ unsafe fn black_brush() -> HBRUSH {
     HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0)
 }
 
-unsafe fn white_brush() -> HBRUSH {
-    HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0)
-}
-
-unsafe fn create_font(height: f32, weight: FONT_WEIGHT) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -(height.round() as i32),
-            0,
-            0,
-            0,
-            weight.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
-            w!("Segoe UI"),
-        )
-    }
-}
-
-unsafe fn paint_pairing(hwnd: HWND) {
-    let ui = ui();
-    let mut paint = PAINTSTRUCT::default();
-    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-    let mut client = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-    let width = client.right - client.left;
-    let height = client.bottom - client.top;
-    if width > 0 && height > 0 {
-        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-        let label_font = unsafe { create_font(18.0 * scale, FW_NORMAL) };
-        let code_font = unsafe { create_font(72.0 * scale, FW_SEMIBOLD) };
-        unsafe {
-            FillRect(hdc, &client, white_brush());
-            SetBkMode(hdc, TRANSPARENT);
-            let old_font = SelectObject(hdc, HGDIOBJ(label_font.0));
-            SetTextColor(hdc, COLORREF(0x00707070));
-            let mut label = wide("Pairing code");
-            let label_len = label.len() - 1;
-            let label_top = (height as f32 * 0.24).round() as i32;
-            let mut label_rect = RECT {
-                left: 0,
-                top: label_top,
-                right: width,
-                bottom: label_top + (24.0 * scale).round() as i32,
-            };
-            DrawTextW(
-                hdc,
-                &mut label[..label_len],
-                &mut label_rect as *mut RECT,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(hdc, HGDIOBJ(code_font.0));
-            SetTextColor(hdc, COLORREF(0x00202020));
-            let code_text = ui.shared.code();
-            let mut code = wide(&code_text);
-            let code_len = code.len() - 1;
-            let code_top = (height as f32 * 0.42).round() as i32;
-            let mut code_rect = RECT {
-                left: 0,
-                top: code_top,
-                right: width,
-                bottom: code_top + (84.0 * scale).round() as i32,
-            };
-            DrawTextW(
-                hdc,
-                &mut code[..code_len],
-                &mut code_rect as *mut RECT,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(HGDIOBJ(label_font.0));
-            let _ = DeleteObject(HGDIOBJ(code_font.0));
-        }
-    }
-    let _ = unsafe { EndPaint(hwnd, &paint) };
-}
-
 unsafe fn paint_mirror(hwnd: HWND) {
     let ui = ui();
     let mut paint = PAINTSTRUCT::default();
@@ -991,10 +789,6 @@ unsafe extern "system" fn tray_wndproc(
             }
             LRESULT(0)
         }
-        MSG_PAIRING_SHOW => {
-            show_pairing(ui);
-            LRESULT(0)
-        }
         MSG_SERVER_FAILED => {
             handle_server_failed(ui);
             LRESULT(0)
@@ -1037,33 +831,6 @@ unsafe extern "system" fn tray_wndproc(
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
-    }
-}
-
-unsafe extern "system" fn pairing_wndproc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_PAINT => {
-            unsafe { paint_pairing(hwnd) };
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_CLOSE => {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            let ui = ui();
-            if ui.pairing_hwnd.load(Ordering::Acquire) == hwnd_raw(hwnd) {
-                ui.pairing_hwnd.store(0, Ordering::Release);
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -1166,19 +933,6 @@ mod tests {
         }
     }
 
-    fn pairing_visible() -> Option<isize> {
-        let raw = UI.get()?.pairing_hwnd.load(Ordering::Acquire);
-        (raw != 0 && unsafe { IsWindowVisible(raw_hwnd(raw)) }.as_bool()).then_some(raw)
-    }
-
-    fn pairing_hidden() -> Option<()> {
-        match UI.get().map(|ui| ui.pairing_hwnd.load(Ordering::Acquire)) {
-            Some(0) => Some(()),
-            Some(raw) if !unsafe { IsWindowVisible(raw_hwnd(raw)) }.as_bool() => Some(()),
-            _ => None,
-        }
-    }
-
     fn mirror_hidden() -> Option<()> {
         match UI.get().map(|ui| ui.mirror_hwnd.load(Ordering::Acquire)) {
             Some(0) => Some(()),
@@ -1211,10 +965,7 @@ mod tests {
 
     #[test]
     fn video_frames_open_hide_and_reopen_the_mirror_window() {
-        let shared = Arc::new(SharedState::new(
-            "Test Receiver".to_string(),
-            "123456".to_string(),
-        ));
+        let shared = Arc::new(SharedState::new("Test Receiver".to_string()));
         let ui_shared = Arc::clone(&shared);
         let ui_thread = std::thread::spawn(move || {
             init(ui_shared).expect("initialize UI");
@@ -1236,23 +987,10 @@ mod tests {
         });
 
         let tray = raw_hwnd(UI.get().unwrap().tray_hwnd.load(Ordering::Acquire));
-        let request_pairing = || unsafe {
-            let _ = PostMessageW(Some(tray), MSG_PAIRING_SHOW, WPARAM(0), LPARAM(0));
-        };
-        request_pairing();
-        let pairing = wait_until(Duration::from_secs(5), pairing_visible);
-        unsafe {
-            let _ = PostMessageW(Some(raw_hwnd(pairing)), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-        wait_until(Duration::from_secs(5), pairing_hidden);
-
-        request_pairing();
-        wait_until(Duration::from_secs(5), pairing_visible);
         let renderer = DesktopRenderer::new(Arc::clone(&shared));
         let first = open_sample_stream(&renderer);
         push_sample(first.as_ref());
         let mirror = wait_until(Duration::from_secs(10), mirror_visible);
-        wait_until(Duration::from_secs(5), pairing_hidden);
         wait_until(Duration::from_secs(5), || mirror_painted(mirror));
         {
             let store = lock(&shared.frame);
@@ -1273,18 +1011,9 @@ mod tests {
         }
         wait_until(Duration::from_secs(5), mirror_hidden);
 
-        request_pairing();
-        wait_until(Duration::from_secs(5), pairing_visible);
         let second = open_sample_stream(&renderer);
         push_sample(second.as_ref());
         let mirror = wait_until(Duration::from_secs(10), mirror_visible);
-        wait_until(Duration::from_secs(5), pairing_hidden);
-        request_pairing();
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            pairing_hidden().is_some(),
-            "mirroring must not raise the pairing prompt"
-        );
         let mut previous_version = lock(&shared.frame).version;
         wait_until(Duration::from_secs(5), || {
             std::thread::sleep(Duration::from_millis(100));

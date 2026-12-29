@@ -65,18 +65,8 @@ fn route_table_matches() {
     let cases: &[(&str, &str, &str, Dispatch)] = &[
         // RTSP/1.0 `POST` handlers.
         ("POST", "/feedback", "RTSP/1.0", Delegated(Route::Feedback)),
-        (
-            "POST",
-            "/pair-pin-start",
-            "RTSP/1.0",
-            Delegated(Route::PairPinStart),
-        ),
-        (
-            "POST",
-            "/pair-setup-pin",
-            "RTSP/1.0",
-            Delegated(Route::PairSetupPin),
-        ),
+        ("POST", "/pair-pin-start", "RTSP/1.0", Unhandled),
+        ("POST", "/pair-setup-pin", "RTSP/1.0", Unhandled),
         (
             "POST",
             "/pair-setup",

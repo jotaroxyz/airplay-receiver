@@ -106,8 +106,6 @@ fn classify(route: Route) -> Dispatch {
 fn classify_rtsp_post(target: &str) -> Dispatch {
     let route = match target {
         "/feedback" => Route::Feedback,
-        "/pair-pin-start" => Route::PairPinStart,
-        "/pair-setup-pin" => Route::PairSetupPin,
         "/pair-setup" => Route::PairSetup,
         "/pair-verify" => Route::PairVerify,
         "/fp-setup" => Route::FairPlaySetup,

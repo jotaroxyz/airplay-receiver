@@ -107,9 +107,8 @@ impl RouteHandlers {
 
     /// Creates handlers that advertise `identity` and pair clients with `state`.
     ///
-    /// The public key of `state` is what `/info`, `/pair-setup` and the reply of
-    /// `/pair-setup-pin` answer with; it replaces
-    /// [`DeviceIdentity::public_key`] so that a client can never cache one
+    /// The public key of `state` is what `/info` and `/pair-setup` answer with; it
+    /// replaces [`DeviceIdentity::public_key`] so that a client can never cache one
     /// identity and be authenticated with another
     pub fn with_pairing(identity: DeviceIdentity, state: Arc<PairingState>) -> Self {
         let mut identity = identity;
@@ -303,8 +302,6 @@ impl RouteHandler for RouteHandlers {
             Route::Feedback => Some(self.feedback_reply()),
             Route::Info => Some(self.info(request)),
             Route::FairPlaySetup => Some(self.fairplay_setup(request)),
-            Route::PairPinStart => Some(self.pairing_reply(|session| session.pin_start())),
-            Route::PairSetupPin => Some(self.pair_setup_pin(request)),
             Route::PairSetup => {
                 let body = request.body;
                 Some(self.pairing_reply(|session| session.setup(body)))

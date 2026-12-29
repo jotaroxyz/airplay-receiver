@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::render::{AudioCodec, Renderer};
-use crate::server::{PasswordChallengeCallback, PinMode};
+pub use crate::server::PasswordChallengeCallback;
 
 /// Told when a client is verified for the first time, so the caller can record its key.
 pub type ClientCallback = Arc<dyn Fn(&[u8; 32]) + Send + Sync>;
@@ -51,8 +51,6 @@ pub struct Config {
     pub seed: [u8; 32],
     /// Device identifier to announce, when the caller has one of its own.
     pub device_id: Option<String>,
-    /// How a client authenticates.
-    pub pin: PinMode,
     /// Digest password, when the caller configured one.
     ///
     /// The password gates `SETUP` and the routes that change what is playing or read
@@ -81,10 +79,8 @@ pub struct Config {
     pub renderer: Arc<dyn Renderer>,
     /// Clients whose keys a previous run verified.
     ///
-    /// With a PIN configured the list also decides whether a client may verify without
-    /// pairing again. With the PIN disabled it is a record only: the legacy `/pair-setup`
-    /// is then the way a first client joins, and refusing it would leave a receiver with
-    /// no way to accept one.
+    /// A record only: the legacy `/pair-setup` is how a first client joins, and the
+    /// list is not an access control.
     pub clients: Arc<Mutex<HashSet<[u8; 32]>>>,
     /// Called when a client is verified for the first time.
     pub on_client: Option<ClientCallback>,
@@ -126,11 +122,10 @@ pub struct Config {
     pub client_policy: crate::server::ClientPolicy,
     /// The feature bitmap advertised, when the caller has one of its own.
     ///
-    /// `None` advertises [`crate::server::DEFAULT_FEATURES`], which is what the protocol's
-    /// build starts from. A bit decides what a client believes the receiver can do: bit 42
-    /// is the one that allows HEVC video, bits 4 and 5 are HLS and slideshow, and bit 27
-    /// picks the pairing protocol. The protocol's `-h265` is this bitmap with bit 42 set, and
-    /// `-hls` is bit 4.
+    /// `None` advertises [`crate::server::DEFAULT_FEATURES`]. A bit decides what a
+    /// client believes the receiver can do: bit 42 is the one that allows HEVC video,
+    /// bits 4 and 5 are HLS and slideshow, and bit 27 selects the pairing protocol.
+    /// The protocol's `-h265` is this bitmap with bit 42 set, and `-hls` is bit 4.
     pub features: Option<u64>,
     /// The display a client is offered in `GET /info`.
     ///
@@ -139,12 +134,6 @@ pub struct Config {
     /// matches, so this is how a receiver asks for a smaller picture or a lower frame
     /// rate without touching the stream afterwards.
     pub display: crate::server::Display,
-    /// Called with the one-time PIN a client is asked for, as it is drawn.
-    ///
-    /// The PIN is the one thing a receiver must show a person, and the library cannot print:
-    /// a program that has to read its own log to find it is a program with the wrong
-    /// interface. Called from a background thread, once per PIN.
-    pub on_pin: Option<PinCallback>,
     /// What to do with artwork a client sends, given its content type.
     ///
     /// The protocol's `-ca`: the bytes are a JPEG or PNG the program may write or show. The
@@ -215,7 +204,6 @@ impl Config {
             advertise: true,
             seed,
             device_id: None,
-            pin: PinMode::OneTime,
             password: None,
             on_password_challenge: None,
             audio_codec: AudioCodec::AacEld,
@@ -235,7 +223,6 @@ impl Config {
             client_policy: crate::server::ClientPolicy::default(),
             features: None,
             display: crate::server::Display::default(),
-            on_pin: None,
             on_artwork: None,
             on_metadata: None,
             on_remote_control: None,
@@ -246,9 +233,6 @@ impl Config {
         }
     }
 }
-
-/// Called with the four-digit PIN a client is being asked for.
-pub type PinCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Called with the content type and bytes of artwork a client sends.
 pub type ArtworkCallback = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;

@@ -11,10 +11,10 @@
 //!
 //! Three values cannot be invented: the name a client sees, the seed every identity key
 //! derives from, and the renderer that plays the media. [`Config::new`] fills in the rest.
-//! Everything else is a field, and the ones a program usually touches are the PIN policy
-//! ([`PinMode`](crate::server::PinMode)), the client list ([`Config::clients`] with [`Config::on_client`]), the PIN
-//! callback ([`Config::on_pin`]) and the diagnostics ([`Config::trace_log`] and the two
-//! dumps).
+//! Everything else is a field, and the ones a program usually touches are the password
+//! ([`Config::password`] with [`Config::on_password_challenge`]), the client list
+//! ([`Config::clients`] with [`Config::on_client`]) and the diagnostics
+//! ([`Config::trace_log`] and the two dumps).
 //!
 //! # What it does not do
 //!
@@ -47,7 +47,7 @@ mod serve;
 mod state;
 
 pub use config::{
-    ArtworkCallback, ClientCallback, Config, MetadataCallback, PinCallback, RemoteControlCallback,
+    ArtworkCallback, ClientCallback, Config, MetadataCallback, RemoteControlCallback,
 };
 pub use runtime::Error;
 pub use serve::{run, serve};

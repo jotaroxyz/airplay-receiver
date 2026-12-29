@@ -49,8 +49,8 @@ synthetic and are not device captures.
   `io-util` and `macros` features, together with `bytes`, `mio`, `pin-project-lite`,
   `socket2`, `tokio-macros` and `windows-sys`. The choice, its alternatives and the MSRV
   evidence are in `docs/ARCHITECTURE.md`.
-- The pairing service draws its random values - the one-time PIN, the SRP salt and private
-  value, and the X25519 key pair of `/pair-verify` - from
+- The pairing service draws its random values - the digest nonce and the X25519 key pair of
+  `/pair-verify` - from
   [`getrandom`](https://crates.io/crates/getrandom) (MIT OR Apache-2.0; the exact version is
   in `Cargo.lock`). It was already pinned as a transitive dependency of `rand_core` before it
   was declared directly, so the dependency set of the product is unchanged.

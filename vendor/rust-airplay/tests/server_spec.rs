@@ -19,8 +19,7 @@ use rust_airplay::fairplay::FairPlaySession;
 use rust_airplay::plist::{self, Plist};
 use rust_airplay::server::{DeviceIdentity, RouteHandlers, Server, ServerConfig};
 use rust_airplay::server::{
-    PairingState, PinMode, RandomError, RandomSource, SessionAuth, SetParameter, SetupPorts,
-    SetupStream,
+    PairingState, RandomError, RandomSource, SessionAuth, SetParameter, SetupPorts, SetupStream,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -609,138 +608,6 @@ async fn setup_derives_the_audio_key_and_answers_the_configured_ports() {
 }
 
 #[tokio::test]
-async fn setup_hashes_the_audio_key_with_a_verified_pairing_secret() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let state = pairing_state(PinMode::Fixed(1234));
-    let server = TestServer::start_with(local_config(), {
-        let state = Arc::clone(&state);
-        let seen = Arc::clone(&seen);
-        move || {
-            let mut handlers = RouteHandlers::with_pairing(pairing_identity(), Arc::clone(&state));
-            let seen = Arc::clone(&seen);
-            handlers.set_setup_callback(move |request| seen.lock().expect("lock").push(request));
-            handlers
-        }
-    })
-    .await;
-    let mut client = server.connect().await;
-    let mut pending = Vec::new();
-
-    let mut challenge = [0u8; 16];
-    challenge[4] = 0x03;
-    let mut handshake = [0u8; 164];
-    handshake[4] = 0x03;
-    for request in [&challenge[..], &handshake[..]] {
-        client
-            .write_all(&request_with_body("POST /fp-setup", "", request))
-            .await
-            .expect("write");
-        read_response(&mut client, &mut pending, Duration::from_secs(5))
-            .await
-            .expect("fairplay response");
-    }
-    let mut reference = FairPlaySession::new();
-    reference.setup(&challenge).expect("reference setup");
-    reference
-        .handshake(&handshake)
-        .expect("reference handshake");
-
-    // Legacy setup opens the key exchange, then the client verifies itself.
-    client
-        .write_all(&request_with_body("POST /pair-setup", "", &[0u8; 32]))
-        .await
-        .expect("write");
-    read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("setup response");
-
-    let private = [0x21u8; 32];
-    let public = rust_airplay::crypto::x25519_public(&private);
-    let identity_seed = [0x33u8; 32];
-    let identity_public = rust_airplay::crypto::ed25519_public_key(&identity_seed);
-    let mut handshake_body = vec![1u8, 0, 0, 0];
-    handshake_body.extend_from_slice(&public);
-    handshake_body.extend_from_slice(&identity_public);
-    client
-        .write_all(&request_with_body("POST /pair-verify", "", &handshake_body))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("handshake response");
-    let (_, body) = response_parts(&response);
-    let server_ecdh: [u8; 32] = body[..32].try_into().expect("server key");
-    let shared = rust_airplay::crypto::x25519_shared(&private, &server_ecdh);
-
-    let keys = rust_airplay::pairing::derive_pair_verify_keys(&shared);
-    let mut signature =
-        rust_airplay::crypto::ed25519_sign(&identity_seed, &[public, server_ecdh].concat());
-    let mut cipher = rust_airplay::crypto::Aes128CtrState::new(&keys.key, &keys.iv).expect("ctr");
-    let mut discarded = [0u8; 64];
-    cipher.apply(&mut discarded);
-    cipher.apply(&mut signature);
-    let mut finish = vec![0u8, 0, 0, 0];
-    finish.extend_from_slice(&signature);
-    client
-        .write_all(&request_with_body("POST /pair-verify", "", &finish))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("finish response");
-    assert!(
-        response.starts_with(b"RTSP/1.0 200 OK\r\n"),
-        "{}",
-        String::from_utf8_lossy(&response)
-    );
-
-    // Now SETUP has to mix the unwrapped audio key with the verified secret.
-    let ekey = vec![0x11u8; 72];
-    let fairplay_key = reference.decrypt(&ekey).expect("reference decrypt");
-    let body = binary_plist(vec![
-        ("ekey", plist::Value::Data(ekey)),
-        ("eiv", plist::Value::Data(vec![0x22; 16])),
-    ]);
-    client
-        .write_all(&request_with_body("SETUP /stream", "", &body))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("setup response");
-    assert!(response.starts_with(b"RTSP/1.0 200 OK\r\n"));
-
-    let expected = rust_airplay::crypto::sha512_concat(&[&fairplay_key, &shared]);
-    {
-        let requests = seen.lock().expect("lock");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].audio_key,
-            Some(expected[..16].try_into().expect("key"))
-        );
-        assert_eq!(requests[0].authentication, SessionAuth::Verified);
-        assert_eq!(requests[0].client_identity, Some(identity_public));
-    }
-
-    // The connection's material was handed out, so a second SETUP cannot reuse
-    // it: the key stays the plain FairPlay one.
-    client
-        .write_all(&request_with_body("SETUP /stream", "", &body))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("second setup");
-    assert!(response.starts_with(b"RTSP/1.0 200 OK\r\n"));
-    {
-        let requests = seen.lock().expect("lock");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].audio_key, Some(fairplay_key));
-    }
-    server.shutdown();
-}
-
-#[tokio::test]
 async fn parameters_report_volume_and_progress_and_answer_451_without_a_content_type() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let server = TestServer::start_with(local_config(), {
@@ -980,7 +847,7 @@ async fn a_trace_reports_what_a_request_asked_and_what_it_got() {
 /// per-connection state exists for, and it is only visible under concurrency.
 #[tokio::test]
 async fn concurrent_connections_pair_independently() {
-    let state = pairing_state(PinMode::Fixed(1234));
+    let state = pairing_state();
     let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
 
     let mut tasks = Vec::new();
@@ -1041,7 +908,6 @@ async fn password_failures_are_counted_across_connections() {
     let state = Arc::new(
         PairingState::with_random(
             [0x5a; 32],
-            PinMode::Disabled,
             Box::new(FixedRandom { next: 1 }),
         )
         .with_password(password),
@@ -1184,8 +1050,8 @@ async fn measures_setup_throughput() {
     server.shutdown();
 }
 
-/// Deterministic random source, so a pairing test can predict the PIN, the salt
-/// and the ephemeral keys.
+/// Deterministic random source, so a pairing test can predict the salt and the
+/// ephemeral keys.
 struct FixedRandom {
     next: u8,
 }
@@ -1204,10 +1070,9 @@ fn pairing_identity() -> DeviceIdentity {
     DeviceIdentity::new("aa:bb:cc:dd:ee:ff", "Pairing Receiver", Vec::new())
 }
 
-fn pairing_state(pin_mode: PinMode) -> Arc<PairingState> {
+fn pairing_state() -> Arc<PairingState> {
     Arc::new(PairingState::with_random(
         [0x5a; 32],
-        pin_mode,
         Box::new(FixedRandom { next: 1 }),
     ))
 }
@@ -1223,7 +1088,6 @@ async fn setup_asks_for_a_password_once_and_then_accepts_the_digest() {
     let state = Arc::new(
         PairingState::with_random(
             [0x5a; 32],
-            PinMode::Disabled,
             Box::new(FixedRandom { next: 1 }),
         )
         .with_password(password),
@@ -1355,7 +1219,6 @@ async fn a_password_guards_parameters_and_flush() {
     let state = Arc::new(
         PairingState::with_random(
             [0x5a; 32],
-            PinMode::Disabled,
             Box::new(FixedRandom { next: 1 }),
         )
         .with_password(password),
@@ -1456,75 +1319,8 @@ fn response_parts(response: &[u8]) -> (&[u8], &[u8]) {
 }
 
 #[tokio::test]
-async fn answers_pair_pin_start_with_the_configured_pin() {
-    let state = pairing_state(PinMode::Fixed(42));
-    let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
-    let mut client = server.connect().await;
-    client
-        .write_all(b"POST /pair-pin-start RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-        .await
-        .expect("write");
-
-    let mut pending = Vec::new();
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    let (head, body) = response_parts(&response);
-    assert!(response.starts_with(b"RTSP/1.0 200 OK\r\n"));
-    assert_eq!(
-        header_value(head, "Audio-Jack-Status"),
-        Some("connected; type=digital")
-    );
-    // The protocol adds nothing to this reply, so it carries no content type.
-    assert_eq!(header_value(head, "Content-Type"), None);
-    assert_eq!(header_value(head, "Content-Length"), None);
-    assert!(body.is_empty());
-    assert_eq!(state.pending_pin().as_deref(), Some("0042"));
-    server.shutdown();
-}
-
-#[tokio::test]
-async fn refuses_pairing_when_no_pin_is_configured() {
-    let state = pairing_state(PinMode::Disabled);
-    let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
-    let mut client = server.connect().await;
-    let mut pending = Vec::new();
-
-    client
-        .write_all(b"POST /pair-pin-start RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    assert!(
-        response.starts_with(b"RTSP/1.0 470 Client Authentication Failure\r\n"),
-        "{}",
-        String::from_utf8_lossy(&response)
-    );
-
-    let body = binary_plist(vec![
-        ("method", rust_airplay::plist::Value::from("pin")),
-        ("user", rust_airplay::plist::Value::from("client")),
-    ]);
-    client
-        .write_all(&request_with_body(
-            "POST /pair-setup-pin",
-            "Content-Type: application/x-apple-binary-plist\r\n",
-            &body,
-        ))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    assert!(response.starts_with(b"RTSP/1.0 470 Client Authentication Failure\r\n"));
-    server.shutdown();
-}
-
-#[tokio::test]
 async fn pair_setup_answers_the_receiver_public_key() {
-    let state = pairing_state(PinMode::Fixed(1234));
+    let state = pairing_state();
     let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
     let mut client = server.connect().await;
     let mut pending = Vec::new();
@@ -1575,95 +1371,8 @@ async fn pair_setup_answers_the_receiver_public_key() {
 }
 
 #[tokio::test]
-async fn pair_setup_pin_needs_a_verified_proof_before_the_third_step() {
-    let state = pairing_state(PinMode::Fixed(1234));
-    let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
-    let mut client = server.connect().await;
-    let mut pending = Vec::new();
-    let plist_type = "Content-Type: application/x-apple-binary-plist\r\n";
-
-    let step_one = binary_plist(vec![
-        ("method", rust_airplay::plist::Value::from("pin")),
-        (
-            "user",
-            rust_airplay::plist::Value::from("AA:BB:CC:DD:EE:FF"),
-        ),
-    ]);
-    client
-        .write_all(&request_with_body(
-            "POST /pair-setup-pin",
-            plist_type,
-            &step_one,
-        ))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    let (head, body) = response_parts(&response);
-    assert_eq!(
-        header_value(head, "Content-Type"),
-        Some("application/x-apple-binary-plist")
-    );
-    let step_one_reply = Plist::parse(body).expect("binary plist");
-    assert_eq!(step_one_reply.get_data("salt").expect("salt").len(), 16);
-    let public = step_one_reply.get_data("pk").expect("pk");
-    assert!(!public.is_empty() && public.len() <= 256);
-
-    // Skip step 2 and seal a key with the all-zero session key of an SRP
-    // context whose proof was never verified. The protocol installs this key.
-    let session_key = [0u8; 40];
-    let keys = rust_airplay::pairing::derive_pair_setup_keys(&session_key);
-    let (decrypt_iv, _) = rust_airplay::pairing::pair_setup_gcm_nonces(&session_key);
-    let attacker_key = [0x11u8; 32];
-    let (epk, tag) =
-        rust_airplay::crypto::aes128_gcm16_encrypt(&keys.key, &decrypt_iv, &attacker_key)
-            .expect("seal");
-    let step_three = binary_plist(vec![
-        ("epk", rust_airplay::plist::Value::Data(epk)),
-        ("authTag", rust_airplay::plist::Value::Data(tag.to_vec())),
-    ]);
-    client
-        .write_all(&request_with_body(
-            "POST /pair-setup-pin",
-            plist_type,
-            &step_three,
-        ))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    assert!(
-        response.starts_with(b"RTSP/1.0 470 Client Authentication Failure\r\n"),
-        "{}",
-        String::from_utf8_lossy(&response)
-    );
-
-    // A request without the plist content type is refused as well, and the
-    // connection is still usable afterwards.
-    client
-        .write_all(&request_with_body("POST /pair-setup-pin", "", &step_one))
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    assert!(response.starts_with(b"RTSP/1.0 470 Client Authentication Failure\r\n"));
-    client
-        .write_all(b"GET /info RTSP/1.0\r\nCSeq: 3\r\n\r\n")
-        .await
-        .expect("write");
-    let response = read_response(&mut client, &mut pending, Duration::from_secs(5))
-        .await
-        .expect("response");
-    assert!(response.starts_with(b"RTSP/1.0 200 OK\r\n"));
-    server.shutdown();
-}
-
-#[tokio::test]
 async fn pair_verify_signs_the_exchange_and_closes_on_a_bad_signature() {
-    let state = pairing_state(PinMode::Fixed(1234));
+    let state = pairing_state();
     let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
     let mut client = server.connect().await;
     let mut pending = Vec::new();
@@ -1744,8 +1453,8 @@ async fn pair_verify_signs_the_exchange_and_closes_on_a_bad_signature() {
 }
 
 #[tokio::test]
-async fn pair_verify_without_a_pin_falls_back_to_the_legacy_setup() {
-    let state = pairing_state(PinMode::Disabled);
+async fn pair_verify_without_setup_falls_back_to_the_legacy_setup() {
+    let state = pairing_state();
     let server = TestServer::start_with(local_config(), pairing_handlers(Arc::clone(&state))).await;
     let mut client = server.connect().await;
     let mut pending = Vec::new();
@@ -1828,8 +1537,7 @@ async fn pairing_routes_are_not_implemented_without_a_pairing_state() {
     let mut client = server.connect().await;
     let mut pending = Vec::new();
     for request in [
-        &b"POST /pair-pin-start RTSP/1.0\r\nCSeq: 1\r\n\r\n"[..],
-        b"POST /pair-setup RTSP/1.0\r\nCSeq: 2\r\n\r\n",
+        &b"POST /pair-setup RTSP/1.0\r\nCSeq: 2\r\n\r\n"[..],
         b"POST /pair-verify RTSP/1.0\r\nCSeq: 3\r\n\r\n",
     ] {
         client.write_all(request).await.expect("write");
