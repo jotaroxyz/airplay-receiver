@@ -7,7 +7,7 @@ Windows tray app that receives iPhone/iPad Screen Mirroring over AirPlay and sho
 - Advertises the desktop's computer name over mDNS (`_airplay._tcp` and `_raop._tcp`); no Bonjour install needed.
 - Runs open: no PIN or password. An iPhone connects and mirrors as soon as it is chosen, with no pairing popup or on-screen credential.
 - The mirror window is created on the first decoded video frame and shows only the picture. Closing it hides it until the next connection. It is sized to the picture within the desktop work area and adapts if the stream changes resolution or orientation.
-- Frames are decoded on a background worker with a compressed-frame queue, so frame bursts do not stall the receiver or build up a stale backlog; the window always paints the newest decoded frame, scaled with area averaging or bilinear filtering instead of nearest-neighbour stretching.
+- Frames are decoded on a background worker from a bounded compressed-frame queue; the window paints the latest available decoded frame, using fractional-area averaging when shrinking and bilinear filtering when enlarging instead of nearest-neighbour stretching.
 - Audio is not played.
 - Tray menu: Quit.
 
@@ -20,6 +20,7 @@ Windows tray app that receives iPhone/iPad Screen Mirroring over AirPlay and sho
 
 `airplay-receiver.state` and `airplay-receiver.log` are written next to the exe.
 Keep the state file to keep the receiver identity stable between runs.
+If mirroring lags, test the release build; the unoptimized executable can fall behind.
 Set `AIRPLAY_RECEIVER_DEBUG=1` (or pass `--debug`) for verbose logs.
 
 ## Installer

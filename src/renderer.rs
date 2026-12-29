@@ -284,13 +284,14 @@ fn decode_stream(
                 continue;
             }
         }
-        {
+        let previous = {
             let mut store = lock(&shared.frame);
             store.width = width;
             store.height = height;
-            std::mem::swap(&mut store.pixels, &mut scratch);
             store.version = store.version.wrapping_add(1);
-        }
+            std::mem::replace(&mut store.pixels, Arc::new(std::mem::take(&mut scratch)))
+        };
+        scratch = Arc::try_unwrap(previous).unwrap_or_default();
         if !shown {
             shown = true;
             shared.post(MSG_MIRROR_SHOW, stream_id as usize);
@@ -363,6 +364,50 @@ mod tests {
             })
             .unwrap();
         wait_for(|| lock(&shared.frame).version == before_flush + 1);
+        stream.close().unwrap();
+    }
+
+    #[test]
+    fn held_frame_snapshot_is_not_mutated_by_publication() {
+        let shared = Arc::new(SharedState::new("Test".to_string()));
+        let renderer = DesktopRenderer::new(Arc::clone(&shared));
+        let stream = renderer
+            .open_video(VideoConfig {
+                width: Some(320),
+                height: Some(240),
+                codec: VideoCodec::H264,
+            })
+            .unwrap();
+
+        let units = sample_access_units();
+        stream
+            .push(VideoFrame {
+                data: units[0].to_vec(),
+                timestamp: 0,
+                keyframe: true,
+            })
+            .unwrap();
+        wait_for(|| lock(&shared.frame).version == 1);
+        let snapshot = lock(&shared.frame).clone();
+        let original: Vec<u8> = snapshot.pixels.as_ref().clone();
+
+        for (index, unit) in units.iter().enumerate().skip(1).take(2) {
+            stream
+                .push(VideoFrame {
+                    data: unit.to_vec(),
+                    timestamp: index as u64 * 3000,
+                    keyframe: false,
+                })
+                .unwrap();
+        }
+        wait_for(|| lock(&shared.frame).version == 3);
+
+        assert_eq!(snapshot.version, 1);
+        assert_eq!(*snapshot.pixels, original);
+        let store = lock(&shared.frame);
+        assert_eq!(store.version, 3);
+        assert!(!Arc::ptr_eq(&snapshot.pixels, &store.pixels));
+        drop(store);
         stream.close().unwrap();
     }
 }

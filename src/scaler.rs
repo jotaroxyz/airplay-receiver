@@ -2,6 +2,63 @@
 #[derive(Default)]
 pub struct Scaler {
     scratch: Vec<u8>,
+    horizontal: Axis,
+    vertical: Axis,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Span {
+    first: u32,
+    last: u32,
+    first_weight: u32,
+    last_weight: u32,
+}
+
+#[derive(Default)]
+struct Axis {
+    src: usize,
+    dst: usize,
+    middle_weight: u32,
+    spans: Vec<Span>,
+}
+
+impl Axis {
+    // Coverage weights are fixed-point fractions of the span total and sum to NORMALIZE_SCALE.
+    fn prepare(&mut self, src: usize, dst: usize) {
+        if self.src == src && self.dst == dst {
+            return;
+        }
+        self.src = src;
+        self.dst = dst;
+        let source = src as u64;
+        let target = dst as u64;
+        let middle_weight = target * NORMALIZE_SCALE / source;
+        self.middle_weight = middle_weight as u32;
+        self.spans.clear();
+        self.spans.reserve(dst);
+        for index in 0..dst {
+            let start = index as u64 * source;
+            let end = start + source;
+            let first = start / target;
+            let last = (end - 1) / target;
+            let (first_weight, last_weight) = if first == last {
+                (NORMALIZE_SCALE as u32, 0)
+            } else {
+                let first_raw = end.min((first + 1) * target) - start;
+                let middle_count = last - first - 1;
+                let first_weight = scale_weight(first_raw, source);
+                let available = NORMALIZE_SCALE - middle_count * middle_weight;
+                let first_weight = first_weight.min(available);
+                (first_weight as u32, (available - first_weight) as u32)
+            };
+            self.spans.push(Span {
+                first: first as u32,
+                last: last as u32,
+                first_weight,
+                last_weight,
+            });
+        }
+    }
 }
 
 impl Scaler {
@@ -66,59 +123,113 @@ impl Scaler {
         dst_width: usize,
         dst_height: usize,
     ) {
+        self.horizontal.prepare(src_width, dst_width);
+        self.vertical.prepare(src_height, dst_height);
         self.scratch.resize(dst_width * src_height * 4, 0);
-        let horizontal = spans(src_width, dst_width);
+        let horizontal = &self.horizontal;
+        let vertical = &self.vertical;
+        let horizontal_middle = horizontal.middle_weight;
+        let vertical_middle = vertical.middle_weight;
+        let scratch = &mut self.scratch;
+        let src_row_bytes = src_width * 4;
+        let scratch_row_bytes = dst_width * 4;
         for sy in 0..src_height {
-            let src_row = &src[sy * src_width * 4..(sy + 1) * src_width * 4];
-            let out_row = &mut self.scratch[sy * dst_width * 4..(sy + 1) * dst_width * 4];
-            for (dx, &(start, end, scale)) in horizontal.iter().enumerate() {
-                let mut sums = [0u32; 3];
-                for pixel in src_row[start * 4..end * 4].chunks_exact(4) {
-                    sums[0] += u32::from(pixel[0]);
-                    sums[1] += u32::from(pixel[1]);
-                    sums[2] += u32::from(pixel[2]);
-                }
-                let out = &mut out_row[dx * 4..dx * 4 + 4];
-                out[0] = average(sums[0], scale);
-                out[1] = average(sums[1], scale);
-                out[2] = average(sums[2], scale);
-                out[3] = 255;
+            let src_row = &src[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+            let out_row = &mut scratch[sy * scratch_row_bytes..(sy + 1) * scratch_row_bytes];
+            for (dx, span) in horizontal.spans.iter().enumerate() {
+                let first = span.first as usize;
+                blend_span(
+                    &mut out_row[dx * 4..dx * 4 + 4],
+                    &src_row[first * 4..],
+                    4,
+                    span,
+                    horizontal_middle,
+                );
             }
         }
-        let vertical = spans(src_height, dst_height);
-        for (dy, &(start, end, scale)) in vertical.iter().enumerate() {
-            let out_row = &mut dst
-                [(y + dy) * dst_stride + x * 4..(y + dy) * dst_stride + (x + dst_width) * 4];
-            for dx in 0..dst_width {
-                let mut sums = [0u32; 3];
-                for sy in start..end {
-                    let pixel = &self.scratch[(sy * dst_width + dx) * 4..];
-                    sums[0] += u32::from(pixel[0]);
-                    sums[1] += u32::from(pixel[1]);
-                    sums[2] += u32::from(pixel[2]);
-                }
-                let out = &mut out_row[dx * 4..dx * 4 + 4];
-                out[0] = average(sums[0], scale);
-                out[1] = average(sums[1], scale);
-                out[2] = average(sums[2], scale);
-                out[3] = 255;
-            }
+        for (dy, span) in vertical.spans.iter().enumerate() {
+            let start = (y + dy) * dst_stride + x * 4;
+            let out_row = &mut dst[start..start + dst_width * 4];
+            let first = span.first as usize;
+            blend_span(
+                out_row,
+                &scratch[first * scratch_row_bytes..],
+                scratch_row_bytes,
+                span,
+                vertical_middle,
+            );
         }
     }
 }
 
-fn spans(src: usize, dst: usize) -> Vec<(usize, usize, u32)> {
-    (0..dst)
-        .map(|index| {
-            let start = index * src / dst;
-            let end = ((index + 1) * src / dst).max(start + 1).min(src);
-            (start, end, 65_536 / (end - start) as u32)
-        })
-        .collect()
+const NORMALIZE_SHIFT: u32 = 24;
+const NORMALIZE_SCALE: u64 = 1 << NORMALIZE_SHIFT;
+
+fn scale_weight(weight: u64, total: u64) -> u64 {
+    (weight * NORMALIZE_SCALE + total / 2) / total
 }
 
-fn average(sum: u32, scale: u32) -> u8 {
-    ((sum * scale + 32_768) >> 16) as u8
+#[inline]
+fn normalize(sum: u32) -> u8 {
+    ((sum + (1 << (NORMALIZE_SHIFT - 1))) >> NORMALIZE_SHIFT) as u8
+}
+
+#[inline(always)]
+fn blend_span(
+    out: &mut [u8],
+    source: &[u8],
+    source_stride: usize,
+    span: &Span,
+    middle_weight: u32,
+) {
+    let count = (span.last - span.first) as usize + 1;
+    let out_len = out.len();
+    if count == 1 {
+        out.copy_from_slice(&source[..out_len]);
+        if out_len == 4 {
+            out[3] = 255;
+        }
+    } else if count == 2 {
+        let last = &source[source_stride..];
+        let w0 = span.first_weight;
+        let w1 = span.last_weight;
+        for (out, (p0, p1)) in out.chunks_exact_mut(4).zip(
+            source[..out_len]
+                .chunks_exact(4)
+                .zip(last[..out_len].chunks_exact(4)),
+        ) {
+            let s0 = u32::from(p0[0]) * w0 + u32::from(p1[0]) * w1;
+            let s1 = u32::from(p0[1]) * w0 + u32::from(p1[1]) * w1;
+            let s2 = u32::from(p0[2]) * w0 + u32::from(p1[2]) * w1;
+            out[0] = normalize(s0);
+            out[1] = normalize(s1);
+            out[2] = normalize(s2);
+            out[3] = 255;
+        }
+    } else {
+        let last = &source[(count - 1) * source_stride..];
+        let middle = &source[source_stride..(count - 1) * source_stride];
+        let w0 = span.first_weight;
+        let wl = span.last_weight;
+        for (index, out) in out.chunks_exact_mut(4).enumerate() {
+            let offset = index * 4;
+            let p0 = &source[offset..offset + 4];
+            let pl = &last[offset..offset + 4];
+            let mut s0 = u32::from(p0[0]) * w0 + u32::from(pl[0]) * wl;
+            let mut s1 = u32::from(p0[1]) * w0 + u32::from(pl[1]) * wl;
+            let mut s2 = u32::from(p0[2]) * w0 + u32::from(pl[2]) * wl;
+            for row in middle.chunks_exact(source_stride) {
+                let pixel = &row[offset..offset + 4];
+                s0 += u32::from(pixel[0]) * middle_weight;
+                s1 += u32::from(pixel[1]) * middle_weight;
+                s2 += u32::from(pixel[2]) * middle_weight;
+            }
+            out[0] = normalize(s0);
+            out[1] = normalize(s1);
+            out[2] = normalize(s2);
+            out[3] = 255;
+        }
+    }
 }
 
 fn copy_rows(
@@ -212,6 +323,44 @@ mod tests {
         Scaler::new().draw(&src, 4, 1, &mut dst, 8, 0, 0, 2, 1);
         assert_eq!(pixel(&dst, 2, 0, 0), [128, 128, 128, 255]);
         assert_eq!(pixel(&dst, 2, 1, 0), [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn downscales_with_fractional_box_coverage() {
+        let red = [0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        let green = [0, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255];
+        let mut dst = vec![0u8; 2 * 4];
+        let mut scaler = Scaler::new();
+        scaler.draw(&red, 3, 1, &mut dst, 8, 0, 0, 2, 1);
+        assert_eq!(pixel(&dst, 2, 0, 0), [0, 0, 170, 255]);
+        assert_eq!(pixel(&dst, 2, 1, 0), [0, 0, 0, 255]);
+        scaler.draw(&green, 3, 1, &mut dst, 8, 0, 0, 2, 1);
+        assert_eq!(pixel(&dst, 2, 0, 0), [0, 85, 0, 255]);
+        assert_eq!(pixel(&dst, 2, 1, 0), [0, 85, 0, 255]);
+    }
+
+    #[test]
+    fn downscales_vertically_with_fractional_box_coverage() {
+        let src = [0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        let mut dst = vec![0u8; 2 * 4];
+        Scaler::new().draw(&src, 1, 3, &mut dst, 4, 0, 0, 1, 2);
+        assert_eq!(pixel(&dst, 1, 0, 0), [0, 0, 170, 255]);
+        assert_eq!(pixel(&dst, 1, 0, 1), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn downscales_spans_with_more_than_two_taps() {
+        let src = [
+            255, 0, 0, 255, 0, 0, 0, 255, 100, 0, 0, 255, 200, 0, 0, 255, 0, 0, 0, 255,
+        ];
+        let mut horizontal = vec![0u8; 2 * 4];
+        Scaler::new().draw(&src, 5, 1, &mut horizontal, 8, 0, 0, 2, 1);
+        assert_eq!(pixel(&horizontal, 2, 0, 0), [122, 0, 0, 255]);
+        assert_eq!(pixel(&horizontal, 2, 1, 0), [100, 0, 0, 255]);
+        let mut vertical = vec![0u8; 2 * 4];
+        Scaler::new().draw(&src, 1, 5, &mut vertical, 4, 0, 0, 1, 2);
+        assert_eq!(pixel(&vertical, 1, 0, 0), [122, 0, 0, 255]);
+        assert_eq!(pixel(&vertical, 1, 0, 1), [100, 0, 0, 255]);
     }
 
     #[test]

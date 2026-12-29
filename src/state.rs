@@ -1,5 +1,5 @@
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -11,11 +11,11 @@ pub const MSG_MIRROR_CLOSE: u32 = WM_APP + 4;
 pub const MSG_SERVER_FAILED: u32 = WM_APP + 5;
 pub const MSG_SERVER_STOPPED: u32 = WM_APP + 6;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct FrameStore {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
     pub version: u64,
 }
 

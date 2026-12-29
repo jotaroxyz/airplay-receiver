@@ -722,10 +722,8 @@ unsafe fn paint_mirror(hwnd: HWND) {
                 }
                 return;
             };
-            {
-                let store = lock(&ui.shared.frame);
-                buffer.render(&store);
-            }
+            let snapshot = lock(&ui.shared.frame).clone();
+            buffer.render(&snapshot);
             let _ = unsafe { BitBlt(hdc, 0, 0, width, height, Some(buffer.dc), 0, 0, SRCCOPY) };
         });
     }
@@ -1030,7 +1028,7 @@ mod tests {
             let mut store = lock(&shared.frame);
             store.width = 640;
             store.height = 480;
-            store.pixels = vec![0x80; 640 * 480 * 4];
+            store.pixels = Arc::new(vec![0x80; 640 * 480 * 4]);
             store.version += 1;
         }
         let stream_id = shared.active_stream.load(Ordering::Acquire);
