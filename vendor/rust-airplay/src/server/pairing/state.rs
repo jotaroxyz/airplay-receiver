@@ -127,10 +127,32 @@ pub enum PinMode {
 /// setup of its own, answering for the client's public key.
 pub type ClientRegisteredCheck = Box<dyn Fn(&[u8; ED25519_KEY_SIZE]) -> bool + Send + Sync>;
 
-/// Draws the next digest password when a `SETUP` request needs authentication.
+/// Draws the digest password when a protected request is challenged.
 ///
-/// Returning `None` keeps the current password.
-pub type PasswordChallengeCallback = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// The flag is true when a new pairing attempt starts (or the current attempt used
+/// up its chances), so the receiver should draw a fresh password. When false the
+/// attempt is continuing: return the current password (or `None` to keep it) and
+/// only refresh any prompt. Returning `None` keeps the current password.
+pub type PasswordChallengeCallback = Arc<dyn Fn(bool) -> Option<String> + Send + Sync>;
+
+/// Challenges allowed in one pairing attempt before a fresh password is drawn.
+const MAX_PASSWORD_CHALLENGE_ATTEMPTS: u32 = 3;
+
+/// Unused digest nonces kept while an attempt is in flight.
+const MAX_ISSUED_NONCES: usize = 8;
+
+/// Receiver-wide progress through one pairing attempt.
+///
+/// AirPlay clients may send the digest on a new connection after a challenge and
+/// may retry a rejected digest, so the nonce and the code have to outlive one TCP
+/// connection. Keeping several issued nonces accepts a retry that picked an earlier
+/// challenge while still refusing replayed digests after they were used.
+#[derive(Debug, Default)]
+struct PasswordAttempt {
+    active: bool,
+    challenges: u32,
+    nonces: std::collections::VecDeque<String>,
+}
 
 /// Receiver-wide pairing state, shared by the handlers of every connection.
 ///
@@ -143,6 +165,7 @@ pub struct PairingState {
     pin_mode: PinMode,
     password: Mutex<Option<Vec<u8>>>,
     password_challenge: Option<PasswordChallengeCallback>,
+    password_attempt: Mutex<PasswordAttempt>,
     password_failures: Mutex<PasswordFailures>,
     password_lockout: std::time::Duration,
     pin_failures: Mutex<PinFailures>,
@@ -171,6 +194,7 @@ impl PairingState {
             pin_mode,
             password: Mutex::new(None),
             password_challenge: None,
+            password_attempt: Mutex::new(PasswordAttempt::default()),
             password_failures: Mutex::new(PasswordFailures::default()),
             password_lockout: PASSWORD_LOCKOUT,
             pin_failures: Mutex::new(PinFailures::default()),
@@ -192,39 +216,114 @@ impl PairingState {
         self
     }
 
-    /// Sets the callback that draws a fresh password whenever `SETUP` is challenged.
+    /// Sets the callback that draws the password when a protected request is challenged.
     ///
-    /// This is how a receiver rotates a per-request password (for example a six-digit
-    /// pairing code) before every digest challenge. It applies only when a password is
-    /// configured.
+    /// This is how a receiver rotates a per-attempt password (for example a six-digit
+    /// pairing code). The callback is told whether a new pairing attempt starts; within
+    /// one attempt the same code is kept across re-challenges and digest retries so a
+    /// client can resubmit it on the same or a new connection. It applies only when a
+    /// password is configured.
     pub fn with_password_challenge(mut self, callback: PasswordChallengeCallback) -> Self {
         self.password_challenge = Some(callback);
         self
     }
 
-    /// Replaces the password with the one the challenge callback draws.
+    /// Issues a digest challenge, rotating the password only when a new attempt starts.
     ///
-    /// The account lockout is cleared because the new password is a new secret; old
-    /// failures must not lock out a caller who was given a fresh code. Returns whether
-    /// a new password was installed.
-    pub fn rotate_password(&self) -> bool {
-        let Some(draw) = &self.password_challenge else {
-            return false;
-        };
-        let Some(password) = draw() else {
-            return false;
-        };
+    /// `new_attempt_allowed` is true for `SETUP` and false for routes that only guard an
+    /// existing session. The returned nonce is hex-encoded and accepted by
+    /// [`Self::verify_password_challenge`] from any connection until used.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairingError::Random`] when no nonce could be drawn.
+    pub(crate) fn prepare_password_challenge(
+        &self,
+        new_attempt_allowed: bool,
+    ) -> Result<String, PairingError> {
+        let mut nonce = [0u8; 16];
+        self.fill_random(&mut nonce)?;
+        let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut attempt = self.guard(&self.password_attempt);
+        let failures = self.guard(&self.password_failures).count;
+        let fresh = new_attempt_allowed
+            && (!attempt.active
+                || failures >= MAX_PASSWORD_CHALLENGE_ATTEMPTS
+                || attempt.challenges >= MAX_PASSWORD_CHALLENGE_ATTEMPTS);
+        log::info!(
+            "pairing   challenge ({})",
+            if fresh { "fresh code" } else { "current code" }
+        );
+        if let Some(draw) = &self.password_challenge
+            && let Some(password) = draw(fresh)
         {
             let mut slot = self.guard(&self.password);
-            if slot.is_none() {
-                return false;
+            if slot.is_some() {
+                *slot = Some(password.into_bytes());
+                if fresh {
+                    let mut failures = self.guard(&self.password_failures);
+                    failures.count = 0;
+                    failures.blocked_until = None;
+                }
             }
-            *slot = Some(password.into_bytes());
         }
-        let mut failures = self.guard(&self.password_failures);
-        failures.count = 0;
-        failures.blocked_until = None;
-        true
+        if fresh {
+            attempt.challenges = 0;
+            attempt.nonces.clear();
+        }
+        if new_attempt_allowed {
+            attempt.active = true;
+            attempt.challenges = attempt.challenges.saturating_add(1);
+        }
+        attempt.nonces.push_back(nonce.clone());
+        while attempt.nonces.len() > MAX_ISSUED_NONCES {
+            attempt.nonces.pop_front();
+        }
+        Ok(nonce)
+    }
+
+    /// Checks a digest against an issued nonce and the current password.
+    ///
+    /// A matching nonce is consumed whether or not the password is right, so a digest
+    /// cannot be replayed. A successful check ends the attempt; the next challenge
+    /// starts a fresh one.
+    pub(crate) fn verify_password_challenge(
+        &self,
+        method: &str,
+        authorization: &crate::pairing::DigestAuthorization,
+    ) -> Result<(), PairingError> {
+        let nonce_matches = {
+            let mut attempt = self.guard(&self.password_attempt);
+            let position = attempt
+                .nonces
+                .iter()
+                .position(|issued| issued.eq_ignore_ascii_case(&authorization.nonce));
+            match position {
+                Some(index) => {
+                    attempt.nonces.remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !nonce_matches {
+            log::info!("pairing   rejected: unknown or reused nonce");
+            return Err(PairingError::AuthenticationFailed);
+        }
+        match self.verify_password_digest(method, authorization) {
+            Ok(()) => {
+                let mut attempt = self.guard(&self.password_attempt);
+                attempt.active = false;
+                attempt.challenges = 0;
+                attempt.nonces.clear();
+                log::info!("pairing   accepted");
+                Ok(())
+            }
+            Err(error) => {
+                log::info!("pairing   rejected: wrong password");
+                Err(error)
+            }
+        }
     }
 
     /// Sets how long password attempts are refused after the failure bound.

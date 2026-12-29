@@ -59,11 +59,11 @@ pub struct Config {
     /// the session's parameters; the advertisement and pairing routes are answered
     /// without it.
     pub password: Option<String>,
-    /// Draws the next digest password when a `SETUP` request is challenged.
+    /// Draws the digest password when a protected request is challenged.
     ///
-    /// When set, the returned password replaces `password` before the 401 challenge is
-    /// sent, so every pairing attempt can use a fresh code. Returning `None` keeps the
-    /// current password. Called from the control connection task.
+    /// The callback receives `true` when a new pairing attempt starts and `false` when
+    /// an attempt continues across a re-challenge or digest retry. Returning `None`
+    /// keeps the current password. Called from the control connection task.
     pub on_password_challenge: Option<PasswordChallengeCallback>,
     /// The coding an audio stream is expected to carry, when the client does not say.
     ///

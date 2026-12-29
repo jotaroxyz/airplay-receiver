@@ -11,7 +11,7 @@ use crate::server::pairing::SessionAuth;
 
 use super::super::types::*;
 use super::RouteHandlers;
-use super::helpers::{MAX_SETUP_STREAMS, binary_plist, describe_plist, hex, stream_connection_id};
+use super::helpers::{MAX_SETUP_STREAMS, binary_plist, describe_plist, stream_connection_id};
 
 impl RouteHandlers {
     /// Port of `raop_handler_setup`
@@ -30,7 +30,7 @@ impl RouteHandlers {
         // the protocol parses the property list before it challenges
         //, and a receiver should not spend work on a
         // request that has not authenticated yet.
-        if let Some(challenge) = self.digest_challenge(request) {
+        if let Some(challenge) = self.digest_challenge(request, true) {
             return challenge;
         }
         // The protocol reads the body with `plist_from_bin` and carries on with an
@@ -241,39 +241,31 @@ impl RouteHandlers {
     /// on the shared receiver state, so guessing across connections costs
     /// attempts. The nonce is one the port drew from its own random source
     /// instead of the protocol's construction, which hashes a heap address.
-    pub(super) fn digest_challenge(&mut self, request: &RouteRequest<'_>) -> Option<RouteReply> {
+    pub(super) fn digest_challenge(
+        &mut self,
+        request: &RouteRequest<'_>,
+        new_attempt_allowed: bool,
+    ) -> Option<RouteReply> {
         let state = Arc::clone(self.pairing.as_ref()?.shared());
         if !state.has_password() || self.authenticated {
             return None;
         }
         let method = request.head.method.as_str();
-        if let Some(header) = request.head.header("authorization") {
-            if let Some(parsed) = parse_digest_authorization(header) {
-                let nonce_matches = self
-                    .digest_nonce
-                    .is_some_and(|nonce| hex(&nonce) == parsed.nonce);
-                // The challenge is single use, whether or not it matched.
-                self.digest_nonce = None;
-                if nonce_matches && state.verify_password_digest(method, &parsed).is_ok() {
-                    self.authenticated = true;
-                    return None;
-                }
-            }
+        if let Some(header) = request.head.header("authorization")
+            && let Some(parsed) = parse_digest_authorization(header)
+            && state.verify_password_challenge(method, &parsed).is_ok()
+        {
+            self.authenticated = true;
+            return None;
         }
-        // A fresh pairing attempt (or a rejected digest) gets a new password before the
-        // next challenge, so the code shown to the user is the one this connection will
-        // have to answer with.
-        state.rotate_password();
-        let mut nonce = [0u8; 16];
-        if state.fill_random(&mut nonce).is_err() {
+        match state.prepare_password_challenge(new_attempt_allowed) {
+            Ok(nonce) => Some(RouteReply::new(401, "Unauthorized").with_header(
+                "WWW-Authenticate",
+                &format!("Digest realm=\"raop\", nonce=\"{nonce}\""),
+            )),
             // Without randomness there is no challenge worth sending.
-            return Some(RouteReply::new(401, "Unauthorized"));
+            Err(_) => Some(RouteReply::new(401, "Unauthorized")),
         }
-        self.digest_nonce = Some(nonce);
-        Some(RouteReply::new(401, "Unauthorized").with_header(
-            "WWW-Authenticate",
-            &format!("Digest realm=\"raop\", nonce=\"{}\"", hex(&nonce)),
-        ))
     }
 
     /// Reports an accepted `SETUP` to the callback of this connection.

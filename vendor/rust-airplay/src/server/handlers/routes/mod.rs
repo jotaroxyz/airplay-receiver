@@ -71,7 +71,6 @@ pub struct RouteHandlers {
     /// What a `TEARDOWN` releases, when the caller owns session state.
     teardown: Option<Box<dyn FnMut() + Send>>,
     authenticated: bool,
-    digest_nonce: Option<[u8; 16]>,
 }
 
 impl RouteHandlers {
@@ -103,7 +102,6 @@ impl RouteHandlers {
             debug_body: false,
             teardown: None,
             authenticated: false,
-            digest_nonce: None,
         }
     }
 
@@ -297,7 +295,7 @@ impl RouteHandler for RouteHandlers {
             route,
             Route::SetParameter | Route::GetParameter | Route::Flush
         ) {
-            if let Some(challenge) = self.digest_challenge(request) {
+            if let Some(challenge) = self.digest_challenge(request, false) {
                 return Some(challenge);
             }
         }

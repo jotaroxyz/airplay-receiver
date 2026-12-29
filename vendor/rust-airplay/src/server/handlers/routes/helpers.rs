@@ -6,10 +6,6 @@ use crate::plist::{self, Plist};
 
 use super::super::types::*;
 
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// Streams one `SETUP` request may ask for.
 ///
 /// A real client asks for one audio stream and, while mirroring, one more; the

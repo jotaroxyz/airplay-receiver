@@ -65,7 +65,13 @@ fn run(exe_dir: &Path) -> Result<(), String> {
     config.password = Some(code);
     config.on_pin = None;
     let challenge_shared = Arc::clone(&shared);
-    config.on_password_challenge = Some(Arc::new(move || pairing::rotate_code(&challenge_shared)));
+    config.on_password_challenge = Some(Arc::new(move |fresh| {
+        if fresh {
+            pairing::rotate_code(&challenge_shared)
+        } else {
+            pairing::refresh_code(&challenge_shared)
+        }
+    }));
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let receiver_shared = Arc::clone(&shared);

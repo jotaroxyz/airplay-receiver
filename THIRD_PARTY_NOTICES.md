@@ -9,10 +9,12 @@ License: GPL-3.0-or-later. https://crates.io/crates/rust-airplay
 
 This repository vendors a modified copy at `vendor/rust-airplay` from the 0.3.2 crate
 (`[patch.crates-io]` in `Cargo.toml`). The local modification adds the password-challenge
-callback (`Config::on_password_challenge`, `PairingState::with_password_challenge`,
-`PairingState::rotate_password` in `src/receiver/config.rs`, `src/receiver/serve.rs`,
-`src/server/pairing/state.rs`, and `src/server/handlers/routes/setup.rs`); the rest is
-upstream 0.3.2, including its notices below.
+callback and receiver-wide digest attempt state (`Config::on_password_challenge`,
+`PairingState::with_password_challenge`, `prepare_password_challenge`,
+`verify_password_challenge` in `src/receiver/config.rs`, `src/receiver/serve.rs`,
+`src/server/pairing/state.rs`, `src/server/handlers/routes/setup.rs`, and
+`src/server/handlers/routes/mod.rs`); the rest is upstream 0.3.2, including its notices
+below.
 
 rust-airplay includes translations of earlier free-software sources; the original notices are
 retained:

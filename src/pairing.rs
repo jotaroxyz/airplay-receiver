@@ -33,6 +33,12 @@ pub fn rotate_code(shared: &SharedState) -> Option<String> {
     }
 }
 
+/// Reuses the active pairing code and raises the prompt that shows it.
+pub fn refresh_code(shared: &SharedState) -> Option<String> {
+    shared.post(MSG_PAIRING_SHOW, 0);
+    Some(shared.code())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
